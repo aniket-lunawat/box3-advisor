@@ -15,12 +15,33 @@ than scraped.
 
 from __future__ import annotations
 
+import ipaddress
+import os
+import socket
 import time
 from dataclasses import dataclass, field
+from datetime import date, timedelta
+from html.parser import HTMLParser
+from typing import Callable
+from urllib.parse import urljoin, urlparse
 
 import requests
 
-USER_AGENT = "Box3Advisor/0.1 (research tool; contact: set via config)"
+SEC_LOOKBACK_YEARS = 3
+ARXIV_PAUSE_SECONDS = 3.0  # arXiv asks for one request every 3 seconds
+SEC_PAUSE_SECONDS = 0.2
+
+# Phrases starting or ending on one of these aren't meaningful search terms.
+_EDGE_STOPWORDS = {
+    "a", "an", "and", "are", "as", "at", "by", "for", "from", "in", "into",
+    "is", "of", "on", "or", "the", "to", "using", "with",
+}
+
+
+def user_agent() -> str:
+    """SEC asks automated clients to identify themselves with contact details."""
+    contact = os.environ.get("BOX3_CONTACT_EMAIL", "").strip()
+    return f"Box3Advisor/0.1 ({contact})" if contact else "Box3Advisor/0.1"
 
 
 @dataclass
@@ -30,6 +51,8 @@ class Signal:
     snippet: str
     url: str = ""
     date: str = ""
+    matched_phrase: str = ""  # exact phrase that found this, where applicable
+    matched_all_words: bool = False  # found by requiring every word, not a phrase
 
 
 @dataclass
@@ -37,12 +60,68 @@ class ResearchBundle:
     query: str
     signals: list[Signal] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
 
     def add(self, signal: Signal) -> None:
         self.signals.append(signal)
 
     def add_error(self, source: str, message: str) -> None:
         self.errors.append(f"[{source}] {message}")
+
+
+def _normalized_words(query: str) -> list[str]:
+    return query.replace('"', " ").split()
+
+
+def phrase_candidates(query: str, min_words: int = 3, limit: int = 8) -> list[str]:
+    """
+    Exact phrases to try for a query, longest first, starting with the whole
+    query. Never narrower than `min_words`, because the point of searching on
+    a phrase is to avoid matching documents on one or two common words.
+    """
+    words = _normalized_words(query)
+    if not words:
+        return []
+
+    candidates: list[str] = []
+    for size in range(len(words), min(min_words, len(words)) - 1, -1):
+        for start in range(len(words) - size + 1):
+            window = words[start:start + size]
+            is_whole_query = size == len(words)
+            if not is_whole_query and (
+                window[0].lower() in _EDGE_STOPWORDS
+                or window[-1].lower() in _EDGE_STOPWORDS
+            ):
+                continue
+            candidates.append(" ".join(window))
+    return candidates[:limit]
+
+
+def _get(url: str, **kwargs) -> requests.Response:
+    """GET with one retry on a server error (SEC search returns occasional 500s)."""
+    resp = requests.get(url, **kwargs)
+    if resp.status_code >= 500:
+        time.sleep(2)
+        resp = requests.get(url, **kwargs)
+    resp.raise_for_status()
+    return resp
+
+
+def _first_phrase_with_results(
+    query: str,
+    fetch: Callable[[str], list[Signal]],
+    pause: float,
+) -> list[Signal]:
+    """Try each candidate phrase in turn and return the first non-empty result."""
+    for i, phrase in enumerate(phrase_candidates(query)):
+        if i:
+            time.sleep(pause)
+        signals = fetch(phrase)
+        if signals:
+            for s in signals:
+                s.matched_phrase = phrase
+            return signals
+    return []
 
 
 def search_web(query: str, max_results: int = 8) -> list[Signal]:
@@ -63,69 +142,255 @@ def search_web(query: str, max_results: int = 8) -> list[Signal]:
     return out
 
 
+def sec_filing_url(hit: dict) -> str:
+    """
+    Link to the matched document. A search hit's `_id` is
+    "<accession-with-dashes>:<filename>", and the archive path needs the
+    company's CIK without leading zeros and the accession without dashes.
+    """
+    src = hit.get("_source", {})
+    ciks = src.get("ciks") or []
+    accession, _, filename = hit.get("_id", "").partition(":")
+    accession = accession or src.get("adsh", "")
+    if not ciks or not accession:
+        return ""
+    base = f"https://www.sec.gov/Archives/edgar/data/{int(ciks[0])}/{accession.replace('-', '')}"
+    return f"{base}/{filename}" if filename else f"{base}/"
+
+
+def _sec_hit_to_signal(hit: dict) -> Signal:
+    src = hit.get("_source", {})
+    names = src.get("display_names") or [""]
+    root_forms = src.get("root_forms") or [""]
+    form = src.get("form") or root_forms[0]
+    filed = src.get("file_date", "")
+    description = src.get("file_description", "")
+    snippet = f"Form {form} filed {filed}"
+    if description:
+        snippet += f" ({description})"
+    return Signal(
+        source="sec_edgar",
+        title=names[0],
+        snippet=snippet,
+        url=sec_filing_url(hit),
+        date=filed,
+    )
+
+
 def search_sec_edgar(query: str, max_results: int = 5) -> list[Signal]:
     """
     SEC EDGAR full-text search — free, no key.
     Good for: what a public company is already saying about a technology
     or initiative in its own filings (10-K, 8-K, etc).
-    Docs: https://efts.sec.gov/LATEST/search-index?q=...
-    """
-    url = "https://efts.sec.gov/LATEST/search-index"
-    params = {"q": query, "forms": "10-K,8-K,10-Q", "dateRange": "custom"}
-    headers = {"User-Agent": USER_AGENT}
-    resp = requests.get(url, params=params, headers=headers, timeout=15)
-    resp.raise_for_status()
-    data = resp.json()
 
-    out: list[Signal] = []
-    for hit in data.get("hits", {}).get("hits", [])[:max_results]:
-        src = hit.get("_source", {})
-        out.append(
-            Signal(
-                source="sec_edgar",
-                title=src.get("display_names", [""])[0],
-                snippet=f"Form {src.get('root_form', '')} filed {src.get('file_date', '')}",
-                url=f"https://www.sec.gov/Archives/edgar/data/{hit.get('_id', '')}",
-                date=src.get("file_date", ""),
-            )
+    Searches on exact phrases, since unquoted terms match almost anything.
+    Only covers the last SEC_LOOKBACK_YEARS years.
+    """
+    today = date.today()
+    start = today - timedelta(days=365 * SEC_LOOKBACK_YEARS)
+
+    def fetch(phrase: str) -> list[Signal]:
+        resp = _get(
+            "https://efts.sec.gov/LATEST/search-index",
+            params={
+                "q": f'"{phrase}"',
+                "forms": "10-K,8-K,10-Q",
+                "dateRange": "custom",
+                "startdt": start.isoformat(),
+                "enddt": today.isoformat(),
+            },
+            headers={"User-Agent": user_agent()},
+            timeout=20,
         )
-    return out
+        out: list[Signal] = []
+        seen: set[str] = set()
+        for hit in resp.json().get("hits", {}).get("hits", []):
+            # One filing can match on several documents; list it once.
+            accession = hit.get("_source", {}).get("adsh") or hit.get("_id", "")
+            if accession in seen:
+                continue
+            seen.add(accession)
+            out.append(_sec_hit_to_signal(hit))
+            if len(out) == max_results:
+                break
+        return out
+
+    return _first_phrase_with_results(query, fetch, SEC_PAUSE_SECONDS)
 
 
 def search_arxiv(query: str, max_results: int = 5) -> list[Signal]:
     """arXiv API — free, no key. Good for how new/unproven a technology still is."""
     import xml.etree.ElementTree as ET
 
-    url = "http://export.arxiv.org/api/query"
-    params = {
-        "search_query": f"all:{query}",
-        "start": 0,
-        "max_results": max_results,
-        "sortBy": "submittedDate",
-        "sortOrder": "descending",
-    }
-    resp = requests.get(url, params=params, timeout=15)
-    resp.raise_for_status()
-
     ns = {"atom": "http://www.w3.org/2005/Atom"}
-    root = ET.fromstring(resp.text)
 
-    out: list[Signal] = []
-    for entry in root.findall("atom:entry", ns):
-        title = entry.findtext("atom:title", default="", namespaces=ns).strip()
-        summary = entry.findtext("atom:summary", default="", namespaces=ns).strip()
-        link = entry.findtext("atom:id", default="", namespaces=ns).strip()
-        published = entry.findtext("atom:published", default="", namespaces=ns).strip()
-        out.append(
-            Signal(
-                source="arxiv",
-                title=title,
-                snippet=summary[:400],
-                url=link,
-                date=published[:10],
-            )
+    def fetch_query(search_query: str) -> list[Signal]:
+        resp = _get(
+            "https://export.arxiv.org/api/query",
+            params={
+                "search_query": search_query,
+                "start": 0,
+                "max_results": max_results,
+                "sortBy": "relevance",
+                "sortOrder": "descending",
+            },
+            headers={"User-Agent": user_agent()},
+            timeout=25,
         )
-    return out
+        root = ET.fromstring(resp.text)
+        out: list[Signal] = []
+        for entry in root.findall("atom:entry", ns):
+            title = entry.findtext("atom:title", default="", namespaces=ns)
+            summary = entry.findtext("atom:summary", default="", namespaces=ns)
+            link = entry.findtext("atom:id", default="", namespaces=ns).strip()
+            published = entry.findtext("atom:published", default="", namespaces=ns).strip()
+            out.append(
+                Signal(
+                    source="arxiv",
+                    title=" ".join(title.split()),
+                    snippet=" ".join(summary.split())[:400],
+                    url=link,
+                    date=published[:10],
+                )
+            )
+        return out
+
+    signals = _first_phrase_with_results(
+        query, lambda phrase: fetch_query(f'all:"{phrase}"'), ARXIV_PAUSE_SECONDS
+    )
+    if signals:
+        return signals
+
+    # Papers word things differently ("supply chain digital twin"), so as a last
+    # resort require every meaningful word to appear, in any order.
+    words = [w for w in _normalized_words(query) if w.lower() not in _EDGE_STOPWORDS]
+    if len(words) < 2:
+        return []
+    time.sleep(ARXIV_PAUSE_SECONDS)
+    signals = fetch_query(" AND ".join(f"all:{w}" for w in words))
+    for s in signals:
+        s.matched_all_words = True
+    return signals
+
+
+class _TextExtractor(HTMLParser):
+    SKIPPED = {"script", "style", "noscript", "svg", "nav", "footer", "header", "form"}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts: list[str] = []
+        self._skip_depth = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.SKIPPED:
+            self._skip_depth += 1
+
+    def handle_endtag(self, tag):
+        if tag in self.SKIPPED and self._skip_depth:
+            self._skip_depth -= 1
+
+    def handle_data(self, data):
+        if not self._skip_depth and data.strip():
+            self.parts.append(" ".join(data.split()))
+
+
+def html_to_text(html: str) -> str:
+    extractor = _TextExtractor()
+    extractor.feed(html)
+    return "\n".join(extractor.parts)
+
+
+def _require_public_url(url: str) -> None:
+    """Pages can steer an agent, so never let it reach this machine or its network."""
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("Only http and https web addresses can be opened.")
+    for info in socket.getaddrinfo(parsed.hostname, parsed.port or 443):
+        address = ipaddress.ip_address(info[4][0])
+        if not address.is_global:
+            raise ValueError("That address points to a private or local network.")
+
+
+def read_page(url: str, max_bytes: int = 3_000_000, max_redirects: int = 3) -> str:
+    """Fetches a public web page or filing and returns its readable text."""
+    for _ in range(max_redirects + 1):
+        _require_public_url(url)
+        resp = requests.get(
+            url,
+            headers={"User-Agent": user_agent()},
+            timeout=20,
+            stream=True,
+            allow_redirects=False,  # each hop gets checked by the line above
+        )
+        with resp:
+            if resp.is_redirect:
+                url = urljoin(url, resp.headers.get("Location", ""))
+                continue
+            if resp.status_code == 403 and urlparse(url).hostname.endswith("sec.gov"):
+                raise ValueError(
+                    "SEC refused the request. Reading filings needs BOX3_CONTACT_EMAIL set "
+                    "to the user's contact details in .env."
+                )
+            resp.raise_for_status()
+            content_type = resp.headers.get("Content-Type", "").lower()
+            if not any(kind in content_type for kind in ("html", "text/plain", "xml")):
+                raise ValueError(f"Can't read this type of document ({content_type or 'unknown'}).")
+            body = b""
+            for chunk in resp.iter_content(65536):
+                body += chunk
+                if len(body) >= max_bytes:
+                    break
+            text = body.decode(resp.encoding or "utf-8", errors="replace")
+        return text.strip() if "text/plain" in content_type else html_to_text(text)
+    raise ValueError("That page redirected too many times.")
+
+
+def _describe_failure(error: Exception) -> str:
+    if isinstance(error, requests.exceptions.SSLError):
+        return (
+            "HTTPS certificate could not be verified. This usually means "
+            "antivirus or a proxy on this network is re-signing traffic, not "
+            "that the source is down. Install the requirements (they include "
+            "`truststore`), or set REQUESTS_CA_BUNDLE to that product's root "
+            f"certificate. Original error: {error}"
+        )
+    return str(error)
+
+
+def _run_phrase_source(
+    bundle: ResearchBundle,
+    source: str,
+    label: str,
+    search: Callable[[str], list[Signal]],
+    coverage: str = "",
+) -> None:
+    """Run a phrase-based source and record what it matched, or that it didn't."""
+    try:
+        signals = search(bundle.query)
+    except Exception as e:  # noqa: BLE001 - surface any backend failure, keep going
+        bundle.add_error(source, _describe_failure(e))
+        return
+
+    bundle.signals.extend(signals)
+    suffix = f" ({coverage})" if coverage else ""
+    full_query = " ".join(_normalized_words(bundle.query)).lower()
+    if not signals:
+        bundle.notes.append(
+            f"{label}: no matches for the query or the phrases within it{suffix}. "
+            "That isn't evidence the topic is absent from this source."
+        )
+    elif signals[0].matched_all_words:
+        bundle.notes.append(
+            f"{label}: no phrase match, so these results contain all the query's "
+            f"words in any order and may be less on-topic{suffix}."
+        )
+    elif signals[0].matched_phrase.lower() != full_query:
+        bundle.notes.append(
+            f"{label}: no match for the full query, so these results match the "
+            f'narrower phrase "{signals[0].matched_phrase}"{suffix}.'
+        )
+    else:
+        bundle.notes.append(f"{label}: results match the full query{suffix}.")
 
 
 def gather(query: str, include_sec: bool = True, include_arxiv: bool = True,
@@ -134,22 +399,22 @@ def gather(query: str, include_sec: bool = True, include_arxiv: bool = True,
     bundle = ResearchBundle(query=query)
 
     try:
-        bundle.signals.extend(search_web(query))
+        web_signals = search_web(query)
+        bundle.signals.extend(web_signals)
+        if not web_signals:
+            bundle.notes.append("Web search: no results.")
     except Exception as e:  # noqa: BLE001 - surface any backend failure, keep going
-        bundle.add_error("web", str(e))
+        bundle.add_error("web", _describe_failure(e))
 
     if include_sec:
         time.sleep(pause_between_calls)
-        try:
-            bundle.signals.extend(search_sec_edgar(query))
-        except Exception as e:  # noqa: BLE001
-            bundle.add_error("sec_edgar", str(e))
+        _run_phrase_source(
+            bundle, "sec_edgar", "SEC EDGAR", search_sec_edgar,
+            coverage=f"filings from the last {SEC_LOOKBACK_YEARS} years",
+        )
 
     if include_arxiv:
         time.sleep(pause_between_calls)
-        try:
-            bundle.signals.extend(search_arxiv(query))
-        except Exception as e:  # noqa: BLE001
-            bundle.add_error("arxiv", str(e))
+        _run_phrase_source(bundle, "arxiv", "arXiv", search_arxiv)
 
     return bundle

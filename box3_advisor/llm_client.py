@@ -2,69 +2,219 @@
 Wraps the Anthropic API call that every Level 3 step uses to turn gathered
 evidence into a structured, schema-validated result.
 
-NOT YET IMPLEMENTED — this is a stub with the intended interface and a
-TODO list. Build this FIRST (see docs/LEVEL3_SPEC.md section 10) and prove
-it works with a trivial example before wiring it into classify.py /
-system_review.py / roadmap.py.
+Uses a single strict tool whose input schema is the pydantic model's JSON schema,
+so output is never parsed out of free text.
 
-Requires:
-  pip install anthropic python-dotenv
-  export ANTHROPIC_API_KEY=... (or put it in a .env file, see .env.example)
+The tool is forced where the model allows it. In live runs on Haiku, leaving the
+choice on "auto" often produced raw markup inside a field, with the real fields
+left nearly empty (4 of 6 first answers, against 0 of 6 when forced). Some models
+(e.g. Sonnet 5.5 and Opus 5.5) reject a forced tool with a 400, so those fall back
+to "auto" plus an explicit instruction. A reply that skips the tool is handled the
+same way as an invalid one.
 """
 
 from __future__ import annotations
 
 import os
+import re
+from pathlib import Path
 from typing import TypeVar
 
+import anthropic
+from dotenv import load_dotenv
 from pydantic import BaseModel
 
 ModelT = TypeVar("ModelT", bound=BaseModel)
 
-DEFAULT_MODEL = "claude-sonnet-4-5"  # TODO: confirm current model name/id
-# at console.anthropic.com/docs/models-overview before building — this
-# changes over time and the spec was written without live API access.
+DEFAULT_MODEL = "claude-haiku-5-5"
+MAX_TOKENS = 16000
+TOOL_NAME = "submit_result"
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+_TOOL_INSTRUCTION = (
+    f"\n\nSubmit your answer by calling the {TOOL_NAME} tool exactly once. "
+    "Don't answer in plain text. Each field holds only its own plain-text value, with no "
+    "XML tags. Put a list's items in that list, never inside another field."
+)
+
+
+_TOOL_MARKUP = re.compile(r"</[A-Za-z_]+>|<parameter\b|<invoke\b")
+_PLACEHOLDERS = {"placeholder", "todo", "tbd", "n/a placeholder"}
+
+
+class LLMError(RuntimeError):
+    """The call failed in a way the caller should show to the user."""
+
+
+def load_environment() -> None:
+    """Load the project's .env. Values already set in the environment win."""
+    load_dotenv(PROJECT_ROOT / ".env")
+
+
+def has_api_key() -> bool:
+    load_environment()
+    return bool(os.environ.get("ANTHROPIC_API_KEY", "").strip())
+
+
+def current_model() -> str:
+    load_environment()
+    return os.environ.get("BOX3_MODEL", "").strip() or DEFAULT_MODEL
+
+
+def create_message(client: anthropic.Anthropic, **kwargs):
+    """Make the request, turning SDK errors into messages a user can act on."""
+    try:
+        return client.messages.create(**kwargs)
+    except anthropic.AuthenticationError as e:
+        raise LLMError("The API key was rejected. Check ANTHROPIC_API_KEY in .env.") from e
+    except anthropic.NotFoundError as e:
+        raise LLMError(f"Model {kwargs['model']!r} wasn't found. Check BOX3_MODEL in .env.") from e
+    except anthropic.RateLimitError as e:
+        raise LLMError("Rate limit reached, even after retries. Try again shortly.") from e
+    except anthropic.APIStatusError as e:
+        if "credit balance" in str(e.message).lower():
+            raise LLMError("Your Anthropic credit balance is too low. Add credit at console.anthropic.com.") from e
+        raise LLMError(f"The Anthropic API returned an error ({e.status_code}): {e.message}") from e
+    except anthropic.APIConnectionError as e:
+        raise LLMError(f"Couldn't reach the Anthropic API: {e}") from e
+
+
+def strict_schema(response_model: type[BaseModel]) -> dict:
+    """The model's JSON schema, tightened to what `strict: true` tools require."""
+
+    def tighten(node):
+        if isinstance(node, list):
+            return [tighten(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+        tightened = {}
+        for key, value in node.items():
+            if key in ("default", "title"):
+                continue
+            if key in ("properties", "$defs"):  # maps of names, so don't read keys as keywords
+                tightened[key] = {name: tighten(sub) for name, sub in value.items()}
+            else:
+                tightened[key] = tighten(value)
+        if tightened.get("type") == "object":
+            tightened["additionalProperties"] = False
+            tightened["required"] = list(tightened.get("properties", {}))
+        return tightened
+
+    return tighten(response_model.model_json_schema())
+
+
+def _reject_malformed_content(result: BaseModel) -> None:
+    """
+    Catches what a schema can't: in live runs Haiku sometimes put raw tool markup
+    inside one string field and a placeholder in another, which is valid JSON but wrong.
+    """
+
+    def walk(value):
+        if isinstance(value, dict):
+            for item in value.values():
+                yield from walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                yield from walk(item)
+        elif isinstance(value, str):
+            yield value
+
+    for text in walk(result.model_dump()):
+        if _TOOL_MARKUP.search(text):
+            raise ValueError(
+                "A field contains tool markup, such as a closing tag or <parameter>. "
+                f"Put each value in its own field, as plain text. It starts: {text[:80]!r}"
+            )
+        if text.strip().lower() in _PLACEHOLDERS:
+            raise ValueError("A field contains only placeholder text. Give the real value.")
+
+
+def _with_retry_note(user_content: str, problem: str) -> str:
+    return (
+        f"{user_content}\n\nA previous attempt at this was rejected, so avoid repeating "
+        f"this problem: {problem[:600]}"
+    )
 
 
 def call_claude(
     system_prompt: str,
     user_content: str,
     response_model: type[ModelT],
-    model: str = DEFAULT_MODEL,
-    max_retries: int = 1,
+    model: str | None = None,
+    max_retries: int = 2,
 ) -> ModelT:
     """
-    Calls Claude with a forced tool-use schema matching `response_model`,
-    so the response is guaranteed-structured rather than free text to be
-    regex-parsed.
+    Calls Claude and returns its answer validated against `response_model`.
 
-    TODO (build this):
-      1. `from anthropic import Anthropic`
-      2. client = Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
-      3. Build a tool definition from response_model.model_json_schema()
-         — name it e.g. "submit_result", force tool_choice to it.
-      4. Call client.messages.create(..., tools=[tool], tool_choice=...)
-      5. Extract the tool_use block's `input` dict, validate with
-         response_model.model_validate(...).
-      6. On a pydantic.ValidationError, retry up to `max_retries` times,
-         appending the validation error message to the prompt so the
-         model can correct itself.
-      7. Raise a clear exception (not a silent None) if it still fails
-         after retries — callers (classify.py etc.) should surface this
-         to the dashboard, not swallow it.
+    An invalid answer, or one that skips the tool, is retried up to `max_retries`
+    times. Each retry starts a fresh request with a note about what went wrong,
+    because in live runs Haiku tended to repeat a mistake it could see in its history.
 
     Raises:
-      RuntimeError if ANTHROPIC_API_KEY is not set (check this up front,
-      fail fast with a clear message rather than a cryptic auth error deep
-      in the anthropic SDK).
+      RuntimeError if ANTHROPIC_API_KEY is not set.
+      LLMError if the API fails, the model declines or gets cut off, or the
+      answer is still invalid after retries.
     """
-    if not os.environ.get("ANTHROPIC_API_KEY"):
+    if not has_api_key():
         raise RuntimeError(
             "ANTHROPIC_API_KEY is not set. Create a .env file (see "
             ".env.example) or export it in your shell before running."
         )
-    raise NotImplementedError(
-        "llm_client.call_claude is a stub — implement per the TODO above "
-        "before building classify.py / system_review.py / roadmap.py on "
-        "top of it. See docs/LEVEL3_SPEC.md section 3."
+
+    model = model or current_model()
+    client = anthropic.Anthropic()
+    tool = {
+        "name": TOOL_NAME,
+        "description": f"Submit the final {response_model.__name__}.",
+        "input_schema": strict_schema(response_model),
+        "strict": True,
+    }
+    messages: list[dict] = [{"role": "user", "content": user_content}]
+    last_problem = ""
+    tool_choice = {"type": "tool", "name": TOOL_NAME, "disable_parallel_tool_use": True}
+
+    for _ in range(max_retries + 1):
+        request = dict(
+            model=model,
+            max_tokens=MAX_TOKENS,
+            system=system_prompt + _TOOL_INSTRUCTION,
+            messages=messages,
+            tools=[tool],
+        )
+        try:
+            response = create_message(client, tool_choice=tool_choice, **request)
+        except LLMError as e:
+            rejected_forcing = (
+                isinstance(e.__cause__, anthropic.BadRequestError)
+                and "tool_choice" in str(e)
+                and tool_choice["type"] == "tool"
+            )
+            if not rejected_forcing:
+                raise
+            tool_choice = {"type": "auto", "disable_parallel_tool_use": True}
+            response = create_message(client, tool_choice=tool_choice, **request)
+
+        if response.stop_reason == "refusal":
+            raise LLMError(f"Claude declined this request (request id {response._request_id}).")
+        if response.stop_reason == "max_tokens":
+            raise LLMError(f"The response hit the {MAX_TOKENS}-token limit before finishing.")
+
+        tool_use = next((b for b in response.content if b.type == "tool_use"), None)
+
+        if tool_use is None:
+            last_problem = "the reply didn't call the tool"
+            messages = [{"role": "user", "content": _with_retry_note(user_content, last_problem)}]
+            continue
+
+        try:
+            result = response_model.model_validate(tool_use.input)
+            _reject_malformed_content(result)
+            return result
+        except ValueError as e:  # pydantic's ValidationError is a ValueError too
+            last_problem = str(e)
+            messages = [{"role": "user", "content": _with_retry_note(user_content, last_problem)}]
+
+    raise LLMError(
+        f"Claude's answer was still invalid after {max_retries} retr"
+        f"{'y' if max_retries == 1 else 'ies'}: {last_problem}"
     )

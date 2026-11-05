@@ -71,40 +71,150 @@ If you have NYU-library access to Gartner or MIT Technology Review, paste the
 relevant excerpt into a text file and pass it with `--supplied path/to/file.txt`
 — it gets folded into both the dossier and the prompt.
 
-Tested in this sandbox with mocked data (outbound web access is blocked here
-by the sandbox's network policy); the live `--supplied`-free path needs to be
-run somewhere with normal internet access (your own machine) to confirm the
-three live sources (web/SEC/arXiv) behave as expected end to end.
+### How the sources behave
+
+- **Phrase matching:** SEC and arXiv search for the query as an exact phrase, then
+  fall back to shorter phrases of at least three words within it. arXiv then falls
+  back to requiring all the words in any order. The dossier and prompt say when a
+  fallback was used, and when a source found nothing. Short, specific queries work
+  best: SEC has no all-words fallback, so a narrower phrase can be a weak match.
+- **SEC EDGAR:** covers 10-K, 8-K and 10-Q filings from the last three years. Set
+  `BOX3_CONTACT_EMAIL` to identify yourself, as the SEC asks of automated clients.
+- **Certificates:** HTTPS is verified against the operating system's certificate
+  store (via `truststore`), so it works on machines where antivirus or a proxy
+  re-signs traffic.
+- **Exit codes:** `0` all sources answered, `1` bad arguments or classification
+  failed, `2` files were written but at least one source failed.
+- **Web results vary** between runs, so two dossiers for one query won't match exactly.
 
 ### Known gaps / next steps (Level 1)
 - Patents (Google Patents / USPTO) and job-postings signals not wired up yet
+- SEC results show which filing matched, not the passage that matched, so read the
+  filing before relying on it
 - No real financial modeling — "cost" stays qualitative (Davenport's
   make-money/save-money framing), not a dollar estimate
 
-## Level 3 — full automation + dashboard (in progress)
+## Level 3 — full automation + dashboard
 
-Scaffolded in `docs/LEVEL3_SPEC.md` — read that first. Full plan: live API
-classification (no more manual copy-paste), a system-review step (Step 2 —
-org diagnostic), a roadmap generator (Step 3 — Davenport-sequence plan),
-local persistence, and a Streamlit dashboard showing all of it together.
+**Status: built and working against the real Claude API on Haiku 5.5.** Your two course
+answers came back right on every repeat run, with fixed and agent research. Beyond those,
+the checks are rule-based scenarios rather than known answers, and Box 2 hasn't been
+confirmed by any known case. Treat results as decision support and check the evidence.
 
-**Build this in an environment with real internet access** (not this
-project's original cloud-sandbox session — it couldn't reach the Anthropic
-API, SEC EDGAR, arXiv, or web search to test any of it live).
+### Two ways in
 
-New files, all stubs with TODOs and docstrings pointing at the spec:
-- `box3_advisor/schema.py` — the data contracts (pydantic models), **done**
-- `box3_advisor/llm_client.py` — wraps the Anthropic API call, **stub, build first**
-- `box3_advisor/classify.py` — Step 1 automated, **stub, build second**
-- `box3_advisor/system_review.py` — Step 2 (new), **stub**
-- `box3_advisor/roadmap.py` — Step 3 (new), **stub**
-- `box3_advisor/store.py` — SQLite persistence for dashboard history, **stub**
-- `app.py` — Streamlit dashboard, **stub, build last**
-- `.env.example` — copy to `.env`, add your Anthropic API key (get one at
-  console.anthropic.com — usage-based, a few cents per run)
+- **Start with a technology:** name it and get the Box 1/2/3 call. Box 3 results continue
+  to the system review, roadmap and business case.
+- **Start with your business:** save its details under **Businesses**, then assess an
+  existing product or technology, a technology to adopt, or an aspirational idea. The call
+  is judged for that business, the review runs in one click from the saved details, and
+  everything collects on its three-box board and risk-against-profit map.
 
-Build order is in `docs/LEVEL3_SPEC.md` section 10 — don't build the
-dashboard before the underlying logic works from plain function calls.
+Reviews work for any box when a business is attached. Roadmaps stay Box 3 only, because
+Davenport's sequence is about adopting something new.
+
+Saved businesses stay on this computer. Their details go to Claude when you run an
+analysis. The subject's name goes to search services, so describe secret ideas in general
+terms. The research agent is blocked from putting the business's name in a search, unless
+you included it in the subject yourself.
+
+### Set up
+
+```bash
+pip install -r requirements.txt
+```
+
+Copy `.env.example` to `.env` and add your Anthropic API key (console.anthropic.com).
+Usage is pay-as-you-go, and the same key works for every model.
+
+### Verify, then use
+
+```bash
+python scripts/verify_live.py
+```
+
+This runs one real schema-validated call, the known-answer checks ("large quantitative
+models" should be Box 3 and "LLMs for customer chatbots" Box 1), a save and read-back,
+a system review and roadmap on fictional data, the research agent on the same known
+answers, and the business flow. It stops at the first failure,
+spends a small amount of credit, and uses a temporary database. Read the review and
+roadmap it prints yourself: code can check their structure, not whether the advice is good.
+
+```bash
+streamlit run app.py
+```
+
+The dashboard has Home, Businesses, Analysis, History and About pages. Without a key it
+still opens, with new analyses turned off.
+For the command line, `python main.py "subject" --classify` runs Step 1 and saves it.
+
+### Research agent
+
+Research can run two ways, chosen with the toggle above **Run Step 1** (on by default)
+or on the command line (`python main.py "subject" --agent`):
+
+- **Agent:** Claude chooses what to search, tries new wording when results are thin, and
+  opens documents, then decides when it has enough. Its steps are listed with the evidence.
+- **Fixed:** the same search of web, SEC and arXiv every time. Faster, cheaper and repeatable.
+
+Only the research is agentic. Both modes then use the same classification step, and
+Steps 2 and 3 stay fixed. The agent is limited to 12 tool calls and 10 turns per run,
+and it can only read: it can't change anything, and it can only open public addresses
+that appeared in its own search results. Everything it reads is treated as untrusted.
+
+To let it read SEC filings, set `BOX3_CONTACT_EMAIL` in `.env`. Without it, SEC refuses
+those requests (searching filings still works). PDFs can't be read.
+
+### Business case
+
+The **Business case** view adds two things to any open run:
+
+- **Financial model:** enter your own costs, benefits, timeline, discount rate and chance
+  of success, and the numbers and charts update as you change them: NPV, payback, ROI,
+  three scenarios, risk-adjusted NPV and the break-even benefit. This is plain arithmetic
+  in `box3_advisor/finance.py`. Claude doesn't set or change these numbers, and they aren't
+  a forecast. Press **Save these numbers** to keep them for History and the deck.
+- **PowerPoint deck:** a download of everything finished so far. It repeats the stored
+  results without another AI call, and long text flows onto extra slides.
+
+Reports you supply (for example from Gartner or Bloomberg) can be PDF or text, in the
+dashboard or with `--supplied`. Scanned or password-protected PDFs get a clear error, and
+only the first 60,000 characters are used, with a warning if anything is cut.
+
+### Choosing a model
+
+The default is `claude-haiku-5-5`, the small, fast tier the spec asks for. To change
+it, set `BOX3_MODEL` in `.env` (for example `claude-sonnet-5-5` or `claude-opus-5-5`).
+
+### Tests
+
+```bash
+python -m unittest discover -s tests -t .
+```
+
+These need no key or network for Level 3: Claude's replies are simulated. They prove
+how the code handles replies, not how good real replies are.
+
+### Layout
+
+- `box3_advisor/schema.py` — data contracts between steps (pydantic)
+- `box3_advisor/business.py` — saved business profiles and the context they add
+- `box3_advisor/charts.py` — the dashboard's charts (Altair)
+- `box3_advisor/ui.py` — the dashboard's styles and components
+- `box3_advisor/llm_client.py` — the Claude call, validation and retry
+- `box3_advisor/agent.py` — the research agent's loop, tools and limits
+- `box3_advisor/classify.py` — Step 1: research + classification
+- `box3_advisor/system_review.py` — Step 2: organization questionnaire to gap analysis
+- `box3_advisor/roadmap.py` — Step 3: Davenport-sequence plan
+- `box3_advisor/documents.py` — reads supplied PDF and text files
+- `box3_advisor/finance.py` — the financial model
+- `box3_advisor/deck.py` — the PowerPoint deck
+- `box3_advisor/store.py` — SQLite history, in `box3_advisor.db` unless `BOX3_DB_PATH` is set
+- `app.py` — Streamlit dashboard
+- `scripts/verify_live.py` — real-API checks
+
+Out of scope: fetching paywalled sources (upload what you have access to instead), and
+multi-user accounts.
 
 ## Open questions (carried over from planning discussion)
 

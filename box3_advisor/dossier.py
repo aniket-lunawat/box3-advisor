@@ -83,6 +83,7 @@ def _signals_to_markdown(bundle: ResearchBundle) -> str:
         "web": "Web / news search",
         "sec_edgar": "SEC EDGAR filings",
         "arxiv": "arXiv research papers",
+        "document": "Documents the research agent read (excerpts)",
     }
 
     lines = []
@@ -115,10 +116,16 @@ def build_dossier(bundle: ResearchBundle, supplied_material: str = "") -> str:
             "",
         ]
 
+    if bundle.notes:
+        parts += [
+            "## Search coverage notes",
+            *[f"- {n}" for n in bundle.notes],
+            "",
+        ]
+
     if bundle.errors:
         parts += [
-            "## Fetch errors (some sources may be unreachable from this "
-            "network, or rate-limited — re-run later or supply the "
+            "## Fetch errors (re-run after addressing these, or supply the "
             "material manually)",
             *[f"- {e}" for e in bundle.errors],
             "",
@@ -127,15 +134,22 @@ def build_dossier(bundle: ResearchBundle, supplied_material: str = "") -> str:
     return "\n".join(parts)
 
 
-def build_classification_prompt(bundle: ResearchBundle, supplied_material: str = "") -> str:
+def build_classification_prompt(
+    bundle: ResearchBundle,
+    supplied_material: str = "",
+    include_primer: bool = True,
+    context: str = "",
+) -> str:
     """
     The full, ready-to-paste prompt: framework rules + gathered evidence +
     what output you want back. Paste this into Claude (or any capable LLM)
-    to get the actual Box 1/2/3 judgment call.
+    to get the actual Box 1/2/3 judgment call. Automated callers send the
+    framework as the system prompt, so they pass include_primer=False.
     """
     parts = [
-        FRAMEWORK_PRIMER,
+        *([FRAMEWORK_PRIMER] if include_primer else []),
         f'\nSubject to classify: "{bundle.query}"\n',
+        *([context, ""] if context else []),
         "## Research evidence gathered",
         _signals_to_markdown(bundle),
     ]
@@ -144,6 +158,14 @@ def build_classification_prompt(bundle: ResearchBundle, supplied_material: str =
         parts += [
             "## Additional supplied material (e.g. Gartner / MIT Tech Review)",
             supplied_material.strip(),
+            "",
+        ]
+
+    if bundle.notes:
+        parts += [
+            "## Search coverage notes",
+            *[f"- {n}" for n in bundle.notes],
+            "(Weigh the evidence with these limits in mind.)",
             "",
         ]
 

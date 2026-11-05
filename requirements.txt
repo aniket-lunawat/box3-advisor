@@ -1,8 +1,13 @@
 requests>=2.31
 ddgs>=8.0
+truststore>=0.10
 
 # Level 3 additions (automated API calls + dashboard):
-anthropic>=0.40
+anthropic>=2.5
 pydantic>=2.5
 python-dotenv>=1.0
-streamlit>=1.38
+streamlit>=1.50
+altair>=5.0
+pandas>=2.0
+pypdf>=5.0
+python-pptx>=1.0
