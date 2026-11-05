@@ -1,0 +1,8 @@
+requests>=2.31
+ddgs>=8.0
+
+# Level 3 additions (automated API calls + dashboard):
+anthropic>=0.40
+pydantic>=2.5
+python-dotenv>=1.0
+streamlit>=1.38

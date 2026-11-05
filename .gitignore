@@ -1,0 +1,6 @@
+output/
+__pycache__/
+*.pyc
+.venv/
+.env
+box3_advisor.db
