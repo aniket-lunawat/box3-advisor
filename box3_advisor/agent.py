@@ -18,6 +18,7 @@ from typing import Callable
 import anthropic
 
 from . import llm_client, research
+from .control import PrivacyGuard
 from .business import KIND_GUIDANCE, BusinessProfile, SubjectKind
 from .research import ResearchBundle, Signal
 
@@ -139,16 +140,17 @@ class _Toolbox:
     def __init__(
         self,
         run: AgentRun,
-        private_name: str = "",
+        privacy: PrivacyGuard | None = None,
         on_step: Callable[[AgentStep], None] | None = None,
+        max_tool_calls: int = MAX_TOOL_CALLS,
     ):
         self.run = run
         self.seen_urls: set[str] = set()
         self.calls = 0
         self.on_step = on_step
-        # The business's name stays out of searches, unless the user's own subject has it.
-        name = private_name.strip().lower()
-        self.private_name = name if len(name) >= 3 and name not in run.bundle.query.lower() else ""
+        self.max_tool_calls = max_tool_calls
+        # The business's name and private details stay out of searches.
+        self.privacy = privacy or PrivacyGuard()
 
     def _record(self, step: AgentStep) -> None:
         self.run.steps.append(step)
@@ -159,7 +161,7 @@ class _Toolbox:
         """Returns (text for Claude, is_error)."""
         self.calls += 1
         target = str(tool_input.get("query") or tool_input.get("url") or "").strip()
-        if self.calls > MAX_TOOL_CALLS:
+        if self.calls > self.max_tool_calls:
             self.run.stopped_by_limit = True
             self._record(AgentStep(name, target, "Skipped: tool limit reached"))
             return "Tool limit reached. Call finish_research now.", True
@@ -180,11 +182,9 @@ class _Toolbox:
     def _search(self, name: str, query: str) -> tuple[str, str]:
         if not query:
             raise ValueError("The query was empty.")
-        if self.private_name and self.private_name in query.lower():
-            raise ValueError(
-                "That search includes the business's name, which must stay private. "
-                "Search for the subject or industry instead."
-            )
+        blocked = self.privacy.check(query)
+        if blocked:
+            raise ValueError(blocked)
         signals = _SEARCHES[name](query)
         known = {(s.source, s.url) for s in self.run.bundle.signals}
         new = [s for s in signals if (s.source, s.url) not in known]
@@ -225,8 +225,14 @@ def run_research(
     kind: SubjectKind = "technology",
     details: str = "",
     on_step: Callable[[AgentStep], None] | None = None,
+    question: str = "",
+    privacy: PrivacyGuard | None = None,
+    max_tool_calls: int = MAX_TOOL_CALLS,
 ) -> AgentRun:
-    """Lets Claude direct the research for `query`, within the limits above."""
+    """
+    Lets Claude direct the research for `query`, within the limits above.
+    `question` narrows it to one research question, when the Advisor delegates.
+    """
     if not llm_client.has_api_key():
         raise RuntimeError(
             "ANTHROPIC_API_KEY is not set. Create a .env file (see .env.example) "
@@ -234,11 +240,16 @@ def run_research(
         )
 
     run = AgentRun(bundle=ResearchBundle(query=query))
-    toolbox = _Toolbox(run, business.name if business else "", on_step)
+    toolbox = _Toolbox(run, privacy or PrivacyGuard(business, query), on_step, max_tool_calls)
     client = anthropic.Anthropic()
     model = model or llm_client.current_model()
 
     content = f'Subject to research: "{query}"\n\n{KIND_GUIDANCE[kind]}'
+    if question.strip():
+        content += (
+            f"\n\nFocus on this research question: {question.strip()}\n"
+            "Gather evidence for it, then call finish_research with what you found."
+        )
     if details.strip():
         content += f"\n\nWhat the user says this subject is: {details.strip()}"
     if business:

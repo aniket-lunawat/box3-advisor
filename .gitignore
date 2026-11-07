@@ -4,3 +4,4 @@ __pycache__/
 .venv/
 .env
 box3_advisor.db
+course_material/
