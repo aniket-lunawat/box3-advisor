@@ -61,6 +61,15 @@ def current_model() -> str:
     return os.environ.get("BOX3_MODEL", "").strip() or DEFAULT_MODEL
 
 
+DEFAULT_AGENT_MODEL = "claude-sonnet-5-5"
+
+
+def agent_model() -> str:
+    """The model for the Advisor, the deep-dive writer and the checker."""
+    load_environment()
+    return os.environ.get("BOX3_AGENT_MODEL", "").strip() or DEFAULT_AGENT_MODEL
+
+
 def create_message(client: anthropic.Anthropic, **kwargs):
     """Make the request, turning SDK errors into messages a user can act on."""
     try:
@@ -187,6 +196,9 @@ def call_claude(
             messages=messages,
             tools=[tool],
         )
+        # Note: strict mode limits schema size ("compiled grammar is too large"). Large
+        # results are split into smaller schemas instead (see deep_dive.py), because
+        # dropping strict mode let tool markup leak into fields in live runs.
         try:
             response = create_message(client, tool_choice=tool_choice, **request)
         except LLMError as e:

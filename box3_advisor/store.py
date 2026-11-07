@@ -8,6 +8,7 @@ from. Set BOX3_DB_PATH to use a different file.
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import uuid
@@ -17,6 +18,9 @@ from pathlib import Path
 
 from .business import BusinessProfile
 from .finance import FinancialModel
+from .checker import CheckedDeepDive, CheckResult
+from .deep_dive import DeepDive
+from .evidence import EvidenceRegistry
 from .schema import ClassificationResult, Roadmap, SystemReviewResult
 from .value import ValueScore
 
@@ -55,6 +59,24 @@ CREATE TABLE IF NOT EXISTS value_scores (
     created_at TEXT NOT NULL,
     result_json TEXT NOT NULL,
     FOREIGN KEY (classification_run_id) REFERENCES classifications(run_id)
+);
+CREATE TABLE IF NOT EXISTS deep_dives (
+    run_id TEXT PRIMARY KEY,
+    classification_run_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    report_json TEXT NOT NULL,
+    check_json TEXT NOT NULL,
+    evidence_json TEXT NOT NULL,
+    rounds INTEGER NOT NULL,
+    FOREIGN KEY (classification_run_id) REFERENCES classifications(run_id)
+);
+CREATE TABLE IF NOT EXISTS conversations (
+    conversation_id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    title TEXT NOT NULL,
+    business_id TEXT,
+    data_json TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS financial_models (
     run_id TEXT PRIMARY KEY,
@@ -202,6 +224,70 @@ def save_value_score(result: ValueScore, classification_run_id: str, db_path: Pa
     return run_id
 
 
+def save_deep_dive(checked: CheckedDeepDive, registry: EvidenceRegistry, classification_run_id: str,
+                   db_path: Path | None = None) -> str:
+    """Saves the report with its checker results and the evidence its citations point to."""
+    run_id = uuid.uuid4().hex
+    with closing(_connect(db_path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO deep_dives VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (run_id, classification_run_id, _now(), checked.report.model_dump_json(),
+             json.dumps(checked.check.to_dict()), json.dumps(registry.to_dict()), checked.rounds),
+        )
+    return run_id
+
+
+def _deep_dive_from_row(row) -> dict | None:
+    if row is None:
+        return None
+    return {
+        "report": DeepDive.model_validate_json(row["report_json"]),
+        "check": CheckResult.from_dict(json.loads(row["check_json"])),
+        "evidence": EvidenceRegistry.from_dict(json.loads(row["evidence_json"])),
+        "rounds": row["rounds"],
+        "created_at": row["created_at"],
+    }
+
+
+def save_conversation(conversation, db_path: Path | None = None) -> None:
+    """Saves an Advisor conversation (advisor.Conversation), creating or replacing it."""
+    now = _now()
+    with closing(_connect(db_path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO conversations VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(conversation_id) DO UPDATE SET updated_at = excluded.updated_at, "
+            "title = excluded.title, business_id = excluded.business_id, data_json = excluded.data_json",
+            (conversation.conversation_id, now, now, conversation.title, conversation.business_id,
+             conversation.to_json()),
+        )
+
+
+def list_conversations(db_path: Path | None = None, limit: int = 50) -> list[dict]:
+    with closing(_connect(db_path)) as conn:
+        rows = conn.execute(
+            "SELECT c.conversation_id, c.created_at, c.updated_at, c.title, c.business_id, b.name AS business_name "
+            "FROM conversations c LEFT JOIN businesses b ON b.business_id = c.business_id "
+            "ORDER BY c.updated_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def get_conversation(conversation_id: str, db_path: Path | None = None):
+    from .advisor import Conversation  # The advisor module imports this one.
+
+    with closing(_connect(db_path)) as conn:
+        row = conn.execute(
+            "SELECT data_json FROM conversations WHERE conversation_id = ?", (conversation_id,)
+        ).fetchone()
+    return Conversation.from_json(row["data_json"]) if row else None
+
+
+def delete_conversation(conversation_id: str, db_path: Path | None = None) -> None:
+    with closing(_connect(db_path)) as conn, conn:
+        conn.execute("DELETE FROM conversations WHERE conversation_id = ?", (conversation_id,))
+
+
 def _latest(conn: sqlite3.Connection, table: str, classification_run_id: str):
     return conn.execute(
         f"SELECT * FROM {table} WHERE classification_run_id = ? ORDER BY created_at DESC LIMIT 1",
@@ -279,6 +365,7 @@ def get_run(classification_run_id: str, db_path: Path | None = None) -> dict | N
             ).fetchone()
         financials = _latest(conn, "financial_models", classification_run_id)
         value_score = _latest(conn, "value_scores", classification_run_id)
+        deep = _latest(conn, "deep_dives", classification_run_id)
 
     return {
         "run_id": row["run_id"],
@@ -296,4 +383,5 @@ def get_run(classification_run_id: str, db_path: Path | None = None) -> dict | N
             FinancialModel.model_validate_json(financials["result_json"]) if financials else None
         ),
         "value_score": ValueScore.model_validate_json(value_score["result_json"]) if value_score else None,
+        "deep_dive": _deep_dive_from_row(deep),
     }

@@ -43,11 +43,13 @@ def _build_user_content(classification: ClassificationResult, system_review: Sys
 def generate_roadmap(
     classification: ClassificationResult,
     system_review: SystemReviewResult,
+    usage: list | None = None,
 ) -> Roadmap:
     result = llm_client.call_claude(
         ROADMAP_PRIMER,
         _build_user_content(classification, system_review),
         Roadmap,
+        usage=usage,
     )
     result.subject = classification.subject
     return result

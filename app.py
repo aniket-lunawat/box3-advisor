@@ -1,6 +1,6 @@
 """
-Box 3 Advisor dashboard. Two ways in: start from a technology, or save a business
-and assess what it has or is thinking about.
+Box 3 Advisor dashboard. The Advisor page is the agent you talk to. The other
+pages let you work step by step, and browse what the agent has made.
 
 Run with: streamlit run app.py
 """
@@ -10,17 +10,17 @@ from __future__ import annotations
 import pandas as pd
 import streamlit as st
 
-from box3_advisor import charts, deck, documents, dossier, finance, llm_client, store, ui
+from box3_advisor import advisor, cards, charts, control, deck, documents, dossier, finance, library, llm_client, store, ui, watch
 from box3_advisor import classify as classify_step
 from box3_advisor import roadmap as roadmap_step
 from box3_advisor import system_review as review_step
-from box3_advisor.business import KIND_LABELS, BusinessProfile
+from box3_advisor.business import KIND_LABELS, VALUE_FIELDS, BusinessProfile
 from box3_advisor.schema import DAVENPORT_STEPS, ClassificationResult
 
 st.set_page_config(page_title="Box 3 Advisor", page_icon="◆", layout="wide")
 
-PAGES = ["Home", "Businesses", "Analysis", "History", "About"]
-VIEWS = ["Result", "Review", "Roadmap", "Business case"]
+PAGES = ["Advisor", "Businesses", "Analysis", "History", "About"]
+VIEWS = ["Result", "Review", "Roadmap", "Business case", "Deep-dive"]
 BUSINESS_CASE = {
     "make_money": "Make money",
     "save_money": "Save money",
@@ -47,7 +47,12 @@ TOOL_ACTIONS = {
     "read_document": "Read",
 }
 RUN_STATE = ("run_id", "classification", "dossier_md", "review_id", "system_review", "roadmap",
-             "financial_model", "run_business_id", "run_kind")
+             "financial_model", "run_business_id", "run_kind", "deep_dive", "value_score")
+SUGGESTIONS = [
+    "Is drone pipeline inspection a Box 3 bet for an inspection services firm?",
+    "Which box are large quantitative models in?",
+    "Should we retire our fax-based ordering system?",
+]
 NO_BUSINESS = "No business (technology scan)"
 NO_BUSINESS_ID = "none"  # A real value, because a select box shows None as "Choose an option".
 
@@ -72,6 +77,8 @@ def open_run(run_id: str) -> None:
         "financial_model": run["financial_model"],
         "run_business_id": run["business_id"],
         "run_kind": run["subject_kind"],
+        "deep_dive": run["deep_dive"],
+        "value_score": run["value_score"],
     })
     if run["business_id"]:
         st.session_state["active_business"] = run["business_id"]
@@ -114,49 +121,234 @@ def sidebar() -> None:
             format_func=lambda i: names.get(i, NO_BUSINESS),
             key="active_business",
         )
-        st.caption(f"Model: {llm_client.current_model()}")
+        if st.session_state.get("page") == "Advisor":
+            advisor_sidebar()
+        st.caption(f"Advisor: {llm_client.agent_model()} · Steps: {llm_client.current_model()}")
 
 
-# Home --------------------------------------------------------------------------------------
+# Advisor ---------------------------------------------------------------------------------
 
-def home_page() -> None:
-    ui.hero(
-        "What should you do next?",
-        "Find out if something is core business, ready to retire, or a real bet on the future, "
-        "then get a plan and the numbers.",
-    )
-    left, right = st.columns(2, gap="medium")
-    with left:
-        ui.render(
-            '<div class="card"><div class="entry-icon">🔭</div><h4>Start with a technology</h4>'
-            "<p>Name any technology or product. Get the Box 1/2/3 call and the evidence behind it.</p></div>"
-        )
-        st.button("Scan a technology", on_click=start_for_business, args=(None,), type="primary", width="stretch")
-    with right:
-        ui.render(
-            '<div class="card"><div class="entry-icon">🏢</div><h4>Start with your business</h4>'
-            "<p>Save your business once, then assess products you have or ideas you're considering.</p></div>"
-        )
-        st.button("Set up my business", on_click=go_to, args=("Businesses",), width="stretch")
+def current_conversation() -> advisor.Conversation:
+    conv = st.session_state.get("conversation")
+    if conv is None:
+        business_id, _ = active_business()
+        conv = advisor.Conversation(business_id=business_id)
+        st.session_state["conversation"] = conv
+    elif not conv.events:
+        conv.business_id, _ = active_business()  # Until it starts, follow the sidebar.
+    return conv
 
-    runs = store.list_runs()
-    if not runs:
+
+def new_conversation() -> None:
+    st.session_state.pop("conversation", None)
+    st.session_state.pop("queued_message", None)
+
+
+def open_conversation(conversation_id: str) -> None:
+    conv = store.get_conversation(conversation_id)
+    if conv:
+        st.session_state["conversation"] = conv
+        if conv.business_id:
+            st.session_state["active_business"] = conv.business_id
+        go_to("Advisor")
+
+
+def queue_message(text: str) -> None:
+    st.session_state["queued_message"] = text
+
+
+def advisor_sidebar() -> None:
+    st.divider()
+    st.button("New conversation", on_click=new_conversation, width="stretch")
+    conv = st.session_state.get("conversation")
+    if conv and conv.events:
+        last = next((e for e in reversed(conv.events) if e["type"] == "usage"), None)
+        if last:
+            m = last["message"]
+            ui.usage_meter(m["weighted"], m["limit"], f"Last message used {m['weighted'] / m['limit']:.0%} of its cap")
+        u = conv.usage
+        st.caption(f"This conversation: {u.get('input', 0):,} tokens in, {u.get('output', 0):,} out, {u.get('cache_read', 0):,} from cache.")
+    watches = watch.list_watches(business_id=st.session_state.get("active_business"))
+    if watches:
+        st.markdown("**Watchlist**")
+        for w in watches:
+            checked = f" · checked {w['last_checked'][:10]}" if w["last_checked"] else " · not checked yet"
+            st.caption(f"{w['subject']}{checked}")
+        st.button("Check my watchlist", on_click=queue_message,
+                  args=("Check my watchlist and tell me what's new.",), width="stretch")
+    recent = store.list_conversations(limit=6)
+    if recent:
+        st.markdown("**Recent conversations**")
+        for row in recent:
+            st.button(row["title"][:40], key=f"conv_{row['conversation_id']}", on_click=open_conversation,
+                      args=(row["conversation_id"],), width="stretch")
+
+
+def group_turns(events: list[dict]) -> list[tuple[str, list[dict]]]:
+    turns: list[tuple[str, list[dict]]] = []
+    for event in events:
+        if event["type"] == "text" and event["role"] == "user":
+            turns.append(("user", [event]))
+        elif event["type"] == "resolved":
+            continue
+        else:
+            if not turns or turns[-1][0] != "assistant":
+                turns.append(("assistant", []))
+            turns[-1][1].append(event)
+    return turns
+
+
+def confirm_card(conv: advisor.Conversation, action: dict) -> None:
+    payload = action["payload"]
+    with st.form(f"confirm_{action['id']}"):
+        st.markdown(f"**{ui.md(action['summary'])}**")
+        st.caption("Nothing is saved until you click Save. Edit anything that's wrong first.")
+        edits = {}
+        if action["kind"] == "business_profile":
+            estimated = set(payload.get("estimated", []))
+            for name, value in payload["fields"].items():
+                label = name.replace("_", " ").capitalize() + (" (the Advisor's estimate)" if name in estimated else "")
+                shown = "\n".join(value) if isinstance(value, list) else str(value)
+                new = st.text_area(label, shown, height=68, key=f"edit_{action['id']}_{name}")
+                if new != shown:
+                    edits[name] = [v.strip() for v in new.splitlines() if v.strip()][:5] if isinstance(value, list) else new.strip()
+        elif action["kind"] == "watch":
+            new = st.text_input("Subject to watch", payload["subject"], key=f"edit_{action['id']}")
+            if new != payload["subject"]:
+                edits["subject"] = new.strip()
+            st.caption(f"Why: {ui.md(payload.get('why', ''))}")
+        else:
+            shown = "\n".join(payload["value"]) if isinstance(payload["value"], list) else str(payload["value"])
+            new = st.text_area(payload["field"].replace("_", " ").capitalize(), shown, key=f"edit_{action['id']}")
+            if new != shown:
+                edits["value"] = new.strip()
+            st.caption(f"Source: {ui.md(payload.get('source', ''))}")
+        save, decline = st.columns(2)
+        approved = save.form_submit_button("Save", type="primary", width="stretch")
+        declined = decline.form_submit_button("Not now", width="stretch")
+    if approved or declined:
+        note = advisor.resolve_pending(conv, action["id"], bool(approved), edits or None)
+        if approved and conv.business_id:
+            st.session_state["pending_business"] = conv.business_id
+        queue_message(note)
+        st.rerun()
+
+
+def render_turn(conv: advisor.Conversation, role: str, events: list[dict], index: int, is_last: bool) -> None:
+    if role == "user":
+        with st.chat_message("user", avatar=":material/person:"):
+            text = events[0]["text"]
+            st.markdown(ui.md(text[1:-1] if text.startswith("[I ") and text.endswith("]") else text))
         return
-    st.subheader("Your portfolio so far")
-    chart_col, stats_col = st.columns([3, 2], gap="medium")
-    with chart_col:
-        st.altair_chart(charts.box_balance_chart(runs), width="stretch")
-    with stats_col:
-        one, two = st.columns(2)
-        with one:
-            ui.tile("Analyses", str(len(runs)))
-        with two:
-            ui.tile("Businesses", str(len(store.list_businesses())))
-    st.subheader("Pick up where you left off")
-    for run in runs[:3]:
-        text, action = st.columns([5, 1])
-        text.markdown(f"**{ui.md(run['subject'])}**  \nBox {run['box']}, {run['confidence']} confidence")
-        action.button("Open", key=f"home_open_{run['run_id']}", on_click=open_run, args=(run["run_id"],))
+    with st.chat_message("assistant", avatar=":material/insights:"):
+        steps = [e for e in events if e["type"] == "step"]
+        plans = [e for e in events if e["type"] == "plan"]
+        if steps or plans:
+            with st.expander(f"Worked through {len(steps)} step{'s' if len(steps) != 1 else ''}"):
+                if plans:
+                    ui.plan(plans[-1]["steps"])
+                    if plans[-1].get("missing"):
+                        st.caption(f"Still missing: {ui.md(plans[-1]['missing'])}")
+                ui.step_rows(steps)
+        for n, event in enumerate(events):
+            kind = event["type"]
+            if kind == "text":
+                st.markdown(ui.md(event["text"]))
+            elif kind == "card":
+                cards.render_event_card(event, f"{index}_{n}")
+            elif kind == "notice":
+                st.caption(ui.md(event["text"]))
+            elif kind == "ask" and is_last:
+                options = event.get("options") or []
+                if options:
+                    cols = st.columns(min(len(options), 3))
+                    for i, option in enumerate(options):
+                        cols[i % len(cols)].button(option, key=f"opt_{index}_{n}_{i}", on_click=queue_message,
+                                                   args=(option,), width="stretch")
+            elif kind == "ask":
+                st.markdown(f"_{ui.md(event['question'])}_")
+            elif kind == "confirm":
+                action = next((p for p in conv.pending if p["id"] == event["action"]["id"]), event["action"])
+                if action["status"] == "pending":
+                    confirm_card(conv, action)
+                else:
+                    st.caption(f"{'Saved' if action['status'] == 'approved' else 'Not saved'}: {ui.md(action['summary'])}")
+
+
+def run_turn(conv: advisor.Conversation, message: str) -> None:
+    with st.chat_message("user", avatar=":material/person:"):
+        st.markdown(ui.md(message[1:-1] if message.startswith("[I ") and message.endswith("]") else message))
+    with st.chat_message("assistant", avatar=":material/insights:"):
+        status = st.status("Thinking...", expanded=True)
+        counter = {"steps": 0}
+
+        def on_event(event: dict) -> None:
+            kind = event["type"]
+            if kind == "step":
+                counter["steps"] += 1
+                status.update(label=f"Working: step {counter['steps']}, {event['tool']}", expanded=True)
+                with status:
+                    ui.step_rows([event])
+            elif kind == "plan":
+                with status:
+                    ui.plan(event["steps"])
+            elif kind == "text" and event["role"] == "assistant":
+                with status:
+                    st.markdown(ui.md(event["text"]))
+
+        try:
+            advisor.respond(conv, message, on_event)
+            status.update(label="Done", state="complete", expanded=False)
+        except RuntimeError as e:
+            status.update(label="That didn't work", state="error")
+            st.error(f"That didn't work: {e}")
+            return
+    if conv.business_id and conv.business_id != st.session_state.get("active_business"):
+        st.session_state["pending_business"] = conv.business_id
+    st.rerun()
+
+
+def advisor_page(can_call_api: bool) -> None:
+    conv = current_conversation()
+    if not conv.events:
+        _, profile = active_business()
+        ui.hero(
+            f"What should {profile.name} do next?" if profile else "What should you do next?",
+            "Ask about a technology, a product you have, or an idea. The Advisor researches it, checks it "
+            "against the course frameworks, and tells you what to change and how, with every claim cited.",
+            eyebrow="Box 3 Advisor",
+        )
+        st.markdown('<div class="section-label">Try asking</div>', unsafe_allow_html=True)
+        for i, suggestion in enumerate(SUGGESTIONS):
+            st.button(suggestion, key=f"suggest_{i}", on_click=queue_message, args=(suggestion,), disabled=not can_call_api)
+        st.markdown('<div class="section-label">Or work step by step</div>', unsafe_allow_html=True)
+        left, right = st.columns(2, gap="medium")
+        left.button("Scan a technology", on_click=start_for_business, args=(None,), width="stretch")
+        right.button("Set up my business", on_click=go_to, args=("Businesses",), width="stretch")
+        lib = library.load_library()
+        course = [e for e in lib.entries() if e["kind"] == "course"]
+        st.caption(
+            f"Knowledge library: {len(course)} course document{'s' if len(course) != 1 else ''} and "
+            f"{len(lib.entries()) - len(course)} built-in summaries. Add course material on the About page."
+        )
+    else:
+        title, _ = st.columns([5, 1])
+        title.markdown(f"### {ui.md(conv.title)}")
+        if conv.business_id:
+            profile = store.get_business(conv.business_id)
+            if profile:
+                st.caption(f"For {profile.name}")
+        turns = group_turns(conv.events)
+        for i, (role, events) in enumerate(turns):
+            render_turn(conv, role, events, i, i == len(turns) - 1)
+
+    message = st.chat_input("Ask the Advisor...", disabled=not can_call_api or bool(conv.open_pending()))
+    if conv.open_pending():
+        st.caption("Save or skip the proposal above to continue.")
+    queued = st.session_state.pop("queued_message", None)
+    message = message or queued
+    if message and can_call_api:
+        run_turn(conv, message.strip())
 
 
 # Businesses --------------------------------------------------------------------------------
@@ -173,6 +365,15 @@ def business_form(existing: BusinessProfile | None, business_id: str | None) -> 
         third, fourth = st.columns(2)
         objectives = third.text_area("Main goals", value=existing.objectives if existing else "", height=90)
         problem = fourth.text_area("Biggest problem right now", value=existing.current_problem if existing else "", height=90)
+        st.markdown('<div class="section-label">Where value comes from (optional, from the course article)</div>', unsafe_allow_html=True)
+        fifth, sixth = st.columns(2)
+        drivers = fifth.text_area("Value drivers, one per line", value="\n".join(existing.value_drivers) if existing else "",
+                                  placeholder="Asset uptime\nCrew utilization", height=90)
+        position = sixth.text_input("Position in the value chain", value=existing.value_chain_position if existing else "",
+                                    placeholder="Specialist service provider to operators")
+        signoff = sixth.text_input("Who signs off on value", value=existing.value_signoff if existing else "", placeholder="CFO")
+        lines = st.text_input("Main income-statement lines", value=existing.income_statement_lines if existing else "",
+                              placeholder="Services revenue 90%; field labor about 55% of revenue")
         submitted = st.form_submit_button("Save business", type="primary")
     if not submitted:
         return
@@ -180,10 +381,17 @@ def business_form(existing: BusinessProfile | None, business_id: str | None) -> 
     if not all(v.strip() for v in values):
         st.error("Please fill in every field. The advice can only use what you describe.")
         return
-    profile = BusinessProfile(
+    fields = dict(
         name=name.strip(), industry=industry.strip(), what_it_does=what.strip(), structure=structure.strip(),
         management_model=model.strip(), objectives=objectives.strip(), current_problem=problem.strip(),
+        value_drivers=[d.strip() for d in drivers.splitlines() if d.strip()][:5],
+        value_chain_position=position.strip(), income_statement_lines=lines.strip(), value_signoff=signoff.strip(),
     )
+    if existing:
+        changed = {k: v for k, v in fields.items() if getattr(existing, k) != v}
+        profile = existing.with_updates(changed, "confirmed") if changed else existing
+    else:
+        profile = BusinessProfile(**fields)
     st.session_state["pending_business"] = store.save_business(profile, business_id)
     st.rerun()
 
@@ -213,6 +421,15 @@ def businesses_page() -> None:
         ui.tile("Initiatives assessed", str(len(runs)))
     with three:
         ui.tile("Box 3 bets", str(sum(1 for r in runs if r["box"] == 3)))
+
+    filled = [(label, getattr(profile, name)) for name, label in VALUE_FIELDS.items() if getattr(profile, name)]
+    if filled:
+        st.markdown('<div class="section-label">Where value comes from</div>', unsafe_allow_html=True)
+        for (label, value), name in zip(filled, [n for n in VALUE_FIELDS if getattr(profile, n)]):
+            shown = "; ".join(value) if isinstance(value, list) else value
+            ui.render(f'<div class="signal">{ui.fact_badge(profile.status(name))} <b>{ui.e(label)}:</b> {ui.e(shown)}</div>')
+    else:
+        st.caption("Add value drivers and income-statement lines under Edit business details, or let the Advisor ask you.")
 
     st.subheader("Your three-box board")
     ui.board({b: [r for r in runs if r["box"] == b] for b in (1, 2, 3)}, KIND_LABELS)
@@ -614,6 +831,22 @@ def business_case_view(c: ClassificationResult) -> None:
     )
 
 
+def deep_dive_view() -> None:
+    score = st.session_state.get("value_score")
+    saved = st.session_state.get("deep_dive")
+    if score is None and saved is None:
+        st.info("The Advisor writes deep-dives: what to change, why and how, checked claim by claim. "
+                "Ask it on the **Advisor** page.")
+        st.button("Go to the Advisor", on_click=go_to, args=("Advisor",))
+        return
+    if score is not None:
+        st.subheader("Is it worth it?")
+        cards.value_card(score)
+    if saved is not None:
+        st.subheader("What to change, and how")
+        cards.deep_dive_card(saved, "analysis")
+
+
 def analysis_page(can_call_api: bool) -> None:
     c = st.session_state.get("classification")
     if c is None:
@@ -641,6 +874,8 @@ def analysis_page(can_call_api: bool) -> None:
         review_view(c, can_call_api)
     elif view == "Roadmap":
         roadmap_view(c, can_call_api)
+    elif view == "Deep-dive":
+        deep_dive_view()
     else:
         business_case_view(c)
 
@@ -649,6 +884,29 @@ def analysis_page(can_call_api: bool) -> None:
 
 def history_page() -> None:
     st.title("History")
+    conversations, analyses = st.tabs(["Conversations", "Analyses"])
+    with conversations:
+        rows = store.list_conversations()
+        if not rows:
+            st.info("Conversations with the Advisor appear here.")
+        for row in rows:
+            text, action = st.columns([5, 1])
+            text.markdown(f"**{ui.md(row['title'])}**  \n{row['updated_at'][:16].replace('T', ' ')} UTC"
+                          + (f" · {ui.md(row['business_name'])}" if row["business_name"] else ""))
+            action.button("Open", key=f"hist_conv_{row['conversation_id']}", on_click=open_conversation,
+                          args=(row["conversation_id"],))
+            conv = store.get_conversation(row["conversation_id"])
+            if conv and conv.activity:
+                with st.expander(f"Activity log: {len(conv.activity)} tool calls"):
+                    st.dataframe(pd.DataFrame([{
+                        "When (UTC)": a["at"][11:19], "Tool": a["tool"], "Tier": control.TIER_LABELS[a["tier"]].split(":")[0],
+                        "On": a["target"], "Result": a["outcome"], "OK": "yes" if a["ok"] else "no",
+                    } for a in conv.activity]), hide_index=True, width="stretch")
+    with analyses:
+        analyses_history()
+
+
+def analyses_history() -> None:
     runs = store.list_runs()
     if not runs:
         st.info("Nothing yet. Your analyses appear here.")
@@ -691,13 +949,31 @@ def about_page() -> None:
     )
     with st.expander("The exact rules given to Claude"):
         st.text(dossier.FRAMEWORK_PRIMER)
+
+    st.subheader("Knowledge library")
+    lib = library.load_library()
+    st.caption("The Advisor searches course material first, then built-in summaries. Course files stay on this "
+               "computer, in a folder git ignores. Built-in summaries are written by the tool, not course material.")
+    st.dataframe(pd.DataFrame([{
+        "Document": e["title"], "Type": "Course material" if e["kind"] == "course" else "Built-in summary",
+        "Passages": e["passages"],
+    } for e in lib.entries()]), hide_index=True, width="stretch")
+    for error in lib.errors:
+        st.warning(error)
+    upload = st.file_uploader("Add course material (PDF, Markdown or text)", type=list(library.COURSE_TYPES), key="course_upload")
+    if upload is not None and st.button("Add to library", type="primary"):
+        try:
+            added = library.add_course_file(upload.name, upload.getvalue())
+            st.success(f"Added {upload.name}: {added} passages.")
+        except documents.DocumentError as e:
+            st.error(str(e))
     st.caption("Based on NYU Tandon's Global Innovation course (MG_GY_7953): Govindarajan's Three-Box Solution, Webb's weak-signal scanning, Davenport & Ronanki's adoption sequence.")
 
 
 def main() -> None:
     ui.inject_css()
-    if "page" not in st.session_state:
-        st.session_state["page"] = "Home"
+    if st.session_state.get("page") not in PAGES:
+        st.session_state["page"] = "Advisor"
     if "analysis_view" not in st.session_state:
         st.session_state["analysis_view"] = "Result"
     # A just-saved business becomes the active one. This has to happen before its widget is drawn.
@@ -710,8 +986,8 @@ def main() -> None:
         st.warning("No API key found, so new analyses are off. Add `ANTHROPIC_API_KEY` to the `.env` file, then refresh.")
 
     page = st.session_state["page"]
-    if page == "Home":
-        home_page()
+    if page == "Advisor":
+        advisor_page(can_call_api)
     elif page == "Businesses":
         businesses_page()
     elif page == "Analysis":

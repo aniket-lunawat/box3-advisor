@@ -280,6 +280,7 @@ class Controller:
             self.failures[key] = self.failures.get(key, 0) + 1
         target = str(
             tool_input.get("query") or tool_input.get("question") or tool_input.get("subject")
+            or tool_input.get("topic") or tool_input.get("field")
             or tool_input.get("key") or ""
         )[:200]
         entry = ActivityEntry(

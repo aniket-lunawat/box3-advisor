@@ -30,11 +30,11 @@ SOURCE_NAMES = {
 }
 LEVELS = ["low", "medium", "high"]
 
-INK = "#52514e"
-MUTED = "#898781"
-GRID = "#e1e0d9"
+INK = "#4a4d55"
+MUTED = "#6e717a"
+GRID = "#e4e4df"
 BASELINE = "#c3c2b7"
-SURFACE = "#fcfcfb"
+SURFACE = "#fafaf7"
 
 
 def _style(chart: alt.TopLevelMixin) -> alt.TopLevelMixin:
@@ -214,3 +214,134 @@ def signal_source_chart(weak_signals: list[str]) -> alt.TopLevelMixin | None:
     bars = base.mark_bar(cornerRadiusEnd=4, height=18, color=BLUE)
     labels = base.mark_text(align="left", dx=6, color=INK, fontSize=13).encode(text="Signals:Q")
     return _style((bars + labels).properties(height=max(90, 36 * len(data)), width="container"))
+
+
+# --- Agent charts ------------------------------------------------------------------------
+# Single-series charts use one neutral tone, with the accent marking what matters most,
+# and always a text label, so nothing depends on color alone.
+
+ACCENT = "#0f6b66"
+NEUTRAL = "#a3a6ad"
+STATUS = {"supported": "#0ca30c", "partly_supported": "#fab219", "outdated": "#ec835a", "not_supported": "#d03b3b"}
+LEVEL_INDEX = {"low": 0, "medium": 1, "high": 2}
+
+
+def value_equation_data(score) -> pd.DataFrame:
+    from .value import FACTOR_LABELS, FACTORS
+
+    weakest = set(score.weakest)
+    return pd.DataFrame([{
+        "Factor": FACTOR_LABELS[f], "Score": score.factor(f).score,
+        "Label": f"{score.factor(f).score}/5" + (" · weakest link" if f in weakest else ""),
+        "Weakest": f in weakest, "Why": score.factor(f).reasoning,
+    } for f in FACTORS])
+
+
+def value_equation_chart(score) -> alt.TopLevelMixin:
+    """Three factors out of 5. They multiply, so the weakest one sets the ceiling."""
+    data = value_equation_data(score)
+    base = alt.Chart(data).encode(
+        y=alt.Y("Factor:N", sort=list(data["Factor"]), title=None,
+                axis=alt.Axis(domain=False, ticks=False, labelColor=INK, labelLimit=200)),
+        x=alt.X("Score:Q", scale=alt.Scale(domain=[0, 5]), axis=alt.Axis(values=[0, 1, 2, 3, 4, 5], title=None, grid=True)),
+        tooltip=["Factor:N", "Score:Q", alt.Tooltip("Why:N", title="Why")],
+    )
+    bars = base.mark_bar(cornerRadiusEnd=4, height=20).encode(
+        color=alt.condition("datum.Weakest", alt.value(ACCENT), alt.value(NEUTRAL)))
+    labels = base.mark_text(align="left", dx=6, color=INK, fontSize=12).encode(text="Label:N")
+    return _style((bars + labels).properties(height=130, width="container"))
+
+
+def trend_data(counts: dict) -> pd.DataFrame:
+    years = sorted(int(y) for y in counts)
+    last = years[-1] if years else None
+    return pd.DataFrame([{
+        "Year": y, "Papers": int(counts[str(y)] if str(y) in counts else counts[y]),
+        "Note": "Partial year" if y == last else "",
+    } for y in years])
+
+
+def trend_chart(counts: dict) -> alt.TopLevelMixin:
+    """Research papers per year. The current year is partial, so it's drawn hollow."""
+    data = trend_data(counts)
+    x = alt.X("Year:O", title=None, axis=alt.Axis(labelAngle=0, grid=False))
+    y = alt.Y("Papers:Q", title=None, axis=alt.Axis(format="~s", tickCount=4))
+    full = data[data["Note"] == ""]
+    line = alt.Chart(full).mark_line(strokeWidth=2, color=ACCENT).encode(x=x, y=y)
+    # Full years are solid dots; the partial year is a hollow ring in the same color.
+    dots = alt.Chart(data).mark_point(size=80, filled=True, stroke=ACCENT, strokeWidth=2, opacity=1).encode(
+        x=x, y=y, fill=alt.condition("datum.Note == ''", alt.value(ACCENT), alt.value(SURFACE)),
+        tooltip=["Year:O", alt.Tooltip("Papers:Q", format=","), "Note:N"],
+    )
+    return _style((line + dots).properties(height=220, width="container"))
+
+
+def impact_effort_data(changes) -> pd.DataFrame:
+    rows, cells = [], {}
+    for i, c in enumerate(changes, 1):
+        cell = (c.effort, c.impact)
+        n = cells.get(cell, 0)
+        cells[cell] = n + 1
+        rows.append({
+            "Change": f"{i}. {c.what}", "Number": str(i), "Box": f"Box {c.box}",
+            "Effort": c.effort.capitalize(), "Impact": c.impact.capitalize(),
+            "Ready": "Ready to start" if c.ready else "Not ready: " + ", ".join(c.missing_anchors()),
+            "x": LEVEL_INDEX[c.effort] + (n % 3 - 1) * 0.14, "y": LEVEL_INDEX[c.impact] + (n // 3 % 3 - 1) * 0.14,
+        })
+    return pd.DataFrame(rows)
+
+
+def impact_effort_chart(changes) -> alt.TopLevelMixin | None:
+    """Impact against effort for each change. Top-left is quick wins."""
+    data = impact_effort_data(changes)
+    if data.empty:
+        return None
+    labels_expr = "datum.value == 0 ? 'Low' : datum.value == 1 ? 'Medium' : 'High'"
+    scale = alt.Scale(domain=[-0.5, 2.5], nice=False)
+    order = [f"Box {b}" for b in (1, 2, 3)]
+    enc = dict(
+        x=alt.X("x:Q", title="Effort", scale=scale, axis=alt.Axis(values=[0, 1, 2], labelExpr=labels_expr, grid=False)),
+        y=alt.Y("y:Q", title="Impact", scale=scale, axis=alt.Axis(values=[0, 1, 2], labelExpr=labels_expr, grid=False)),
+    )
+    dots = alt.Chart(data).mark_circle(size=420, opacity=1, stroke=SURFACE, strokeWidth=2).encode(
+        **enc,
+        color=alt.Color("Box:N", sort=order, scale=alt.Scale(domain=order, range=[BOX_COLORS[b] for b in (1, 2, 3)]),
+                        legend=alt.Legend(orient="top", direction="horizontal", title=None)),
+        tooltip=["Change:N", "Box:N", "Effort:N", "Impact:N", "Ready:N"],
+    )
+    numbers = alt.Chart(data).mark_text(color="#ffffff", fontSize=12, fontWeight="bold").encode(**enc, text="Number:N")
+    rules = pd.DataFrame({"at": [0.5, 1.5]})
+    grid = alt.Chart(rules).mark_rule(color=GRID).encode(x="at:Q") + alt.Chart(rules).mark_rule(color=GRID).encode(y="at:Q")
+    return _style((grid + dots + numbers).properties(height=300, width="container"))
+
+
+def tornado_data(rows, currency: str) -> pd.DataFrame:
+    out = []
+    for r in rows:
+        for side, npv, val in (("Lower", r.npv_at_low, r.low_value), ("Higher", r.npv_at_high, r.high_value)):
+            shown = f"{val:.0%}" if r.field == "discount_rate" else (f"{val:.0f} yr" if r.field == "ramp_up_years" else finance.money(val, currency))
+            out.append({"Assumption": r.label, "Side": side, "NPV value": npv, "NPV": finance.money(npv, currency), "Input": shown})
+    return pd.DataFrame(out)
+
+
+def tornado_chart(rows, base_npv: float, currency: str) -> alt.TopLevelMixin:
+    """How far base NPV moves when each assumption changes on its own. Biggest at the top."""
+    data = tornado_data(rows, currency)
+    order = [r.label for r in rows]
+    bars = alt.Chart(data).mark_bar(height=16, cornerRadius=3).encode(
+        y=alt.Y("Assumption:N", sort=order, title=None, axis=alt.Axis(domain=False, ticks=False, labelColor=INK, labelLimit=200)),
+        x=alt.X("NPV value:Q", title=f"Base NPV ({currency})", axis=alt.Axis(format="~s", tickCount=5)),
+        x2=alt.datum(base_npv),
+        color=alt.Color("Side:N", scale=alt.Scale(domain=["Lower", "Higher"], range=[NEUTRAL, ACCENT]),
+                        legend=alt.Legend(orient="top", direction="horizontal", title="Assumption set")),
+        tooltip=["Assumption:N", "Side:N", alt.Tooltip("Input:N", title="Input"), alt.Tooltip("NPV:N", title="NPV")],
+    )
+    base = alt.Chart(pd.DataFrame({"x": [base_npv]})).mark_rule(color=INK, strokeWidth=1).encode(x="x:Q")
+    return _style((bars + base).properties(height=max(150, 34 * len(rows)), width="container"))
+
+
+def verdict_counts(verdicts) -> pd.DataFrame:
+    from .checker import VERDICT_LABELS
+
+    rows = [{"Verdict": VERDICT_LABELS[k], "Key": k, "Claims": sum(v.verdict == k for v in verdicts)} for k in VERDICT_LABELS]
+    return pd.DataFrame([r for r in rows if r["Claims"]])

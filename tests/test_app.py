@@ -11,7 +11,7 @@ from unittest import mock
 
 from streamlit.testing.v1 import AppTest
 
-from box3_advisor import classify, llm_client, roadmap, store, system_review
+from box3_advisor import classify, finance, llm_client, roadmap, store, system_review
 from box3_advisor.business import BusinessProfile
 from box3_advisor.schema import ClassificationResult, Roadmap, SystemReviewResult
 from tests.test_level3 import CLASSIFICATION, REVIEW, ROADMAP
@@ -61,10 +61,12 @@ class Dashboard(unittest.TestCase):
         self.assertFalse(at.exception)
         return run
 
-    def test_home_loads_with_both_ways_in(self):
+    def test_advisor_is_the_first_page_with_both_manual_ways_in(self):
         at = self.open_app()
+        self.assertEqual(at.session_state["page"], "Advisor")
         self.assertIn("Scan a technology", [b.label for b in at.button])
         self.assertIn("Set up my business", [b.label for b in at.button])
+        self.assertEqual(len(at.chat_input), 1)
 
     def test_sidebar_always_shows_a_real_choice(self):
         at = self.open_app()
@@ -81,7 +83,7 @@ class Dashboard(unittest.TestCase):
 
     def test_every_page_loads(self):
         at = self.open_app()
-        for page in ("Businesses", "Analysis", "History", "About", "Home"):
+        for page in ("Businesses", "Analysis", "History", "About", "Advisor"):
             with self.subTest(page):
                 at.session_state["page"] = page
                 at.run()
@@ -245,3 +247,140 @@ class Dashboard(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AdvisorPage(unittest.TestCase):
+    """The chat page, with the Advisor's reply simulated."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(folder.cleanup)
+        for patcher in (
+            mock.patch.dict(os.environ, {"BOX3_DB_PATH": str(Path(folder.name) / "app.db")}),
+            mock.patch.object(llm_client, "has_api_key", return_value=True),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def app(self, conv=None):
+        at = AppTest.from_file(APP, default_timeout=30)
+        if conv is not None:
+            at.session_state["conversation"] = conv
+        at.run()
+        self.assertFalse(at.exception)
+        return at
+
+    def test_sending_a_message_runs_the_advisor(self):
+        from box3_advisor import advisor
+
+        def fake_respond(conv, message, on_event=None, *args, **kwargs):
+            for event in ({"type": "text", "role": "user", "text": message},
+                          {"type": "step", "tool": "search_library", "target": "box 2", "outcome": "3 passages", "ok": True},
+                          {"type": "text", "role": "assistant", "text": "Box 2 means retiring the past."}):
+                conv.events.append(event)
+                if on_event:
+                    on_event(event)
+            conv.title = "Box 2"
+            store.save_conversation(conv)
+
+        at = self.app()
+        with mock.patch.object(advisor, "respond", side_effect=fake_respond) as respond:
+            at.chat_input[0].set_value("What is Box 2?").run()
+        self.assertFalse(at.exception)
+        respond.assert_called_once()
+        self.assertIn("Box 2 means retiring the past.", text(at))
+        self.assertTrue(any("Worked through 1 step" in e.label for e in at.expander))
+        self.assertEqual(store.list_conversations()[0]["title"], "Box 2")
+
+    def test_suggestion_buttons_send_their_text(self):
+        from box3_advisor import advisor
+
+        at = self.app()
+        with mock.patch.object(advisor, "respond") as respond:
+            button(at, "Which box are large quantitative models in?").click().run()
+        self.assertEqual(respond.call_args.args[1], "Which box are large quantitative models in?")
+
+    def test_confirm_card_saves_only_on_click_and_tells_the_advisor(self):
+        from box3_advisor import advisor
+
+        conv = advisor.Conversation()
+        action = {"id": "a1", "kind": "business_profile", "status": "pending", "summary": "Save the business profile for Acme",
+                  "payload": {"fields": {"name": "Acme", "industry": "Retail", "what_it_does": "Sells", "structure": "Stores",
+                                         "management_model": "Central", "objectives": "Grow", "current_problem": "Margins"},
+                              "estimated": ["objectives"], "business_id": None}}
+        conv.pending.append(action)
+        conv.events += [{"type": "text", "role": "user", "text": "We're Acme"}, {"type": "confirm", "action": action}]
+        at = self.app(conv)
+        self.assertTrue(at.chat_input[0].disabled)
+        self.assertEqual(store.list_businesses(), [])
+        with mock.patch.object(advisor, "respond") as respond:
+            button(at, "Save").click().run()
+        self.assertFalse(at.exception)
+        saved = store.list_businesses()
+        self.assertEqual(saved[0]["name"], "Acme")
+        self.assertEqual(store.get_business(saved[0]["business_id"]).status("objectives"), "estimated")
+        self.assertIn("I confirmed", respond.call_args.args[1])
+
+    def test_every_card_type_renders(self):
+        from box3_advisor import advisor, checker, deep_dive, value
+        from box3_advisor.evidence import EvidenceRegistry
+        from tests.test_deep_dive import registry as evidence_registry
+        from tests.test_deep_dive import report_data
+        from tests.test_value import score_data
+
+        result = ClassificationResult(**CLASSIFICATION)
+        run_id = store.save_classification(result, "# d")
+        score = value.ValueScore(**score_data())
+        store.save_value_score(score, run_id)
+        report = deep_dive.DeepDive(**report_data())
+        check = checker.CheckResult(verdicts=[checker.ClaimVerdict(claim_id="current_state", verdict="partly_supported", note="Narrower.")])
+        store.save_deep_dive(checker.CheckedDeepDive(report, check, 2), evidence_registry(), run_id)
+        model = finance.build_model(finance.FinancialAssumptions(upfront_cost=100, annual_running_cost=10, annual_benefit_at_full_scale=60))
+        conv = advisor.Conversation(title="Drones")
+        conv.events = [
+            {"type": "text", "role": "user", "text": "Analyze drones"},
+            {"type": "plan", "steps": [{"step": "Research", "status": "done"}], "missing": ""},
+            {"type": "card", "card": "research", "question": "Adoption?", "new": 3, "by_source": {"W": 3}, "summary": "s"},
+            {"type": "card", "card": "trend", "topic": "drones", "counts": {"2024": 5, "2025": 9, "2026": 2}, "id": "O1"},
+            {"type": "card", "card": "classification", "run_id": run_id, "result": result.model_dump()},
+            {"type": "card", "card": "value", "run_id": run_id, "result": score.model_dump()},
+            {"type": "card", "card": "deep_dive", "run_id": run_id},
+            {"type": "card", "card": "finance", "model": model.model_dump(), "sensitivity": []},
+            {"type": "card", "card": "deck", "path": "C:/not/allowed.pptx", "name": "allowed.pptx"},
+            {"type": "text", "role": "assistant", "text": "Here is the analysis."},
+        ]
+        at = self.app(conv)
+        page = text(at)
+        for expected in ("Researched: Adoption?", "Value score", "Sell drone inspection reports", "Here is the analysis."):
+            self.assertIn(expected, page)
+        self.assertIn("The deck file is no longer there", " ".join(c.value for c in at.caption))
+        self.assertEqual(len(at.tabs), 5)
+
+    def test_options_from_a_question_become_buttons(self):
+        from box3_advisor import advisor
+
+        conv = advisor.Conversation()
+        conv.events = [{"type": "text", "role": "user", "text": "Help"},
+                       {"type": "ask", "question": "What do you sell?", "options": ["Services", "Products"]}]
+        at = self.app(conv)
+        with mock.patch.object(advisor, "respond") as respond:
+            button(at, "Services").click().run()
+        self.assertEqual(respond.call_args.args[1], "Services")
+
+    def test_history_lists_and_reopens_conversations(self):
+        from box3_advisor import advisor
+
+        conv = advisor.Conversation(title="Drone subscription")
+        conv.events = [{"type": "text", "role": "user", "text": "hi"}]
+        conv.activity = [{"at": "2026-11-06T10:00:00", "tool": "research", "tier": "record", "target": "drones",
+                          "outcome": "8 results", "ok": True, "why": ""}]
+        store.save_conversation(conv)
+        at = AppTest.from_file(APP, default_timeout=30)
+        at.session_state["page"] = "History"
+        at.run()
+        self.assertFalse(at.exception)
+        self.assertIn("Drone subscription", text(at))
+        next(b for b in at.button if b.label == "Open" and "hist_conv" in b.key).click().run()
+        self.assertFalse(at.exception)
+        self.assertEqual(at.session_state["page"], "Advisor")
+        self.assertEqual(at.session_state["conversation"].title, "Drone subscription")

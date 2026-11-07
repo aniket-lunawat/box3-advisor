@@ -378,6 +378,63 @@ def _financial_slide(deck: _Deck, model: FinancialModel) -> None:
               12, MUTED)
 
 
+def _value_slide(deck: _Deck, score) -> None:
+    from .value import FACTOR_LABELS, FACTORS, TRAP_LABELS
+
+    slide = deck.slide(f"Is it worth it? Value {score.total} out of {score.max_total}")
+    deck.text(slide, MARGIN, 1.1, CONTENT_W, 0.35,
+              "Value = Technology x Adoption x Strategic Alignment (Rogers & Sankaranarayanan, HBR 2026). "
+              "The factors multiply, so the weakest one sets the ceiling.", 13, MUTED)
+    tile_w, gap = 3.9, 0.215
+    weakest = set(score.weakest)
+    for i, name in enumerate(FACTORS):
+        label = FACTOR_LABELS[name] + (" (weakest link)" if name in weakest else "")
+        deck.tile(slide, MARGIN + i * (tile_w + gap), CONTENT_TOP, tile_w, 1.25, f"{score.factor(name).score} / 5", label, 26,
+                  fill=MINT if name not in weakest else LINE)
+    items = [f"{FACTOR_LABELS[n]}: {clean(score.factor(n).reasoning)}" for n in FACTORS]
+    items.append(f"To raise the weakest link: {clean(score.raise_weakest_link)}")
+    items += [f"Value trap: {TRAP_LABELS[t.trap]}. {clean(t.explanation)}" for t in score.traps]
+    pages = paginate(items, CONTENT_W - 0.25, CONTENT_H - 1.55, 14)
+    deck.bullets(slide, MARGIN, CONTENT_TOP + 1.55, CONTENT_W, CONTENT_H - 1.55, pages[0], 14)
+    for i, page in enumerate(pages[1:], start=1):
+        more = deck.slide(_paged_title("Is it worth it?", i, len(pages)))
+        deck.bullets(more, MARGIN, CONTENT_TOP, CONTENT_W, CONTENT_H, page, 14)
+
+
+def _deep_dive_slides(deck: _Deck, report) -> None:
+    from .deep_dive import PHASE_LABELS as DD_PHASES
+    from .finance import INCOME_LINE_LABELS
+
+    framing = [clean(report.current_state.summary)]
+    if report.framing.pushback:
+        framing.insert(0, f"Framing: {clean(report.framing.pushback)}")
+    framing += [f"{o.horizon.replace('_', ' ')}: {clean(o.outlook)}" for o in report.outlook]
+    pages = paginate(framing, CONTENT_W - 0.25, CONTENT_H)
+    for i, page in enumerate(pages):
+        slide = deck.slide(_paged_title(f"Today and where it's heading ({report.current_state.lifecycle_stage})", i, len(pages)))
+        deck.bullets(slide, MARGIN, CONTENT_TOP, CONTENT_W, CONTENT_H, page)
+    for number, c in enumerate(report.changes, start=1):
+        status = "Ready to start" if c.ready else "Not ready: missing " + ", ".join(c.missing_anchors())
+        items = [
+            f"Why: {clean(c.why)}", f"How: {clean(c.how)}", f"First step: {clean(c.first_step)}",
+            f"Value driver: {clean(c.value_driver)}. Income statement: {INCOME_LINE_LABELS.get(c.income_statement_line, 'unknown')}. "
+            f"Expected size: {clean(c.expected_size)}.",
+            f"Metric: {clean(c.metric)} (baseline {clean(c.baseline)}). Signs off: {clean(c.signoff)}. Owner: {clean(c.owner)}.",
+            f"Box {c.box} · effort {c.effort} · impact {c.impact} · {status}",
+        ]
+        pages = paginate(items, CONTENT_W - 0.25, CONTENT_H - 0.6, 14)
+        for i, page in enumerate(pages):
+            slide = deck.slide(_paged_title(f"Change {number}: {clean(c.what)[:70]}", i, len(pages)))
+            deck.bullets(slide, MARGIN, CONTENT_TOP, CONTENT_W, CONTENT_H, page, 14)
+    plan = [f"{DD_PHASES[p.phase]} ({clean(p.duration)}): {'; '.join(clean(m) for m in p.milestones)}. "
+            f"Kill criteria: {clean(p.kill_criteria)}" for p in report.phases]
+    plan += [f"Risk: {clean(r.risk)} Early sign: {clean(r.warning_sign)}" for r in report.risks]
+    pages = paginate(plan, CONTENT_W - 0.25, CONTENT_H, 14)
+    for i, page in enumerate(pages):
+        slide = deck.slide(_paged_title("How to implement it, and what could go wrong", i, len(pages)))
+        deck.bullets(slide, MARGIN, CONTENT_TOP, CONTENT_W, CONTENT_H, page, 14)
+
+
 def _closing_slide(deck: _Deck, has_financials: bool) -> None:
     slide = deck.slide("Before relying on this", dark=True)
     items = [
@@ -399,12 +456,21 @@ def build_deck(
     financial_model: FinancialModel | None = None,
     today: date | None = None,
     business_name: str = "",
+    value_score=None,
+    deep_dive=None,
 ) -> bytes:
-    """Returns the .pptx file's bytes. Sections without results are left out."""
+    """
+    Returns the .pptx file's bytes. Sections without results are left out.
+    `value_score` is a value.ValueScore and `deep_dive` a deep_dive.DeepDive, when the Advisor made them.
+    """
     deck = _Deck()
     _title_slide(deck, classification, today or date.today(), business_name)
     _call_slide(deck, classification)
     _evidence_slides(deck, classification)
+    if value_score is not None:
+        _value_slide(deck, value_score)
+    if deep_dive is not None:
+        _deep_dive_slides(deck, deep_dive)
     if classification.box == 3:
         _readiness_slide(deck, classification)
     if system_review:

@@ -418,3 +418,54 @@ def gather(query: str, include_sec: bool = True, include_arxiv: bool = True,
         _run_phrase_source(bundle, "arxiv", "arXiv", search_arxiv)
 
     return bundle
+
+
+OPENALEX_URL = "https://api.openalex.org/works"
+TREND_YEARS = 10
+MIN_PHRASE_PAPERS = 20
+
+
+def search_openalex_trend(topic: str, years: int = TREND_YEARS, today: date | None = None) -> tuple[dict[int, int], Signal]:
+    """
+    Research papers per year matching `topic`, from OpenAlex (free, no key).
+    Shows where a technology sits on its S-curve. The current year is partial,
+    and the signal says so.
+    """
+    topic = topic.strip()
+    if not topic:
+        raise ValueError("The topic was empty.")
+    this_year = (today or date.today()).year
+    first = this_year - years + 1
+
+    def fetch(search: str) -> dict[int, int]:
+        resp = _get(
+            OPENALEX_URL,
+            params={"search": search, "filter": f"from_publication_date:{first}-01-01", "group_by": "publication_year"},
+            headers={"User-Agent": user_agent()},
+            timeout=20,
+        )
+        found = {year: 0 for year in range(first, this_year + 1)}
+        for group in resp.json().get("group_by", []):
+            try:
+                year = int(group.get("key"))
+            except (TypeError, ValueError):
+                continue
+            if first <= year <= this_year:
+                found[year] = int(group.get("count", 0))
+        return found
+
+    # The exact phrase first: loose words match far too much ("large quantitative models"
+    # matched hundreds of thousands of unrelated papers a year).
+    matched = "exact phrase"
+    counts = fetch(f'"{topic}"') if " " in topic else fetch(topic)
+    if " " in topic and sum(counts.values()) < MIN_PHRASE_PAPERS:
+        counts, matched = fetch(topic), "all the words, as the exact phrase found too few"
+    shown = "; ".join(f"{y}: {n:,}" for y, n in counts.items())
+    signal = Signal(
+        source="openalex",
+        title=f'Research papers per year on "{topic}" (OpenAlex)',
+        snippet=f"Papers per year matching {matched}: {shown}. {this_year} is only partly counted so far.",
+        url=f"https://openalex.org/works?search={requests.utils.quote(topic)}",
+        date=(today or date.today()).isoformat(),
+    )
+    return counts, signal

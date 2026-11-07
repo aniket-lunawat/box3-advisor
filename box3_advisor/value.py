@@ -180,8 +180,11 @@ def score_value(
     model: str | None = None,
     usage: list | None = None,
 ) -> ValueScore:
+    business_note = ""
+    if business is not None:
+        business_note = f"The business profile is evidence {registry.add_business(business)}. Cite it for alignment.\n\n"
     content = (
-        f"Subject: {subject}\n\n"
+        f"Subject: {subject}\n\n" + business_note +
         f"Box call already made: Box {classification.box} ({classification.confidence} confidence). "
         f"{classification.justification}\n"
         f"Business case from that call: {classification.business_case}\n\n"

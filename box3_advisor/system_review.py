@@ -68,11 +68,14 @@ Change being considered: {(inputs.proposed_change or "").strip() or classificati
 """
 
 
-def review(inputs: SystemReviewInput, classification: ClassificationResult) -> SystemReviewResult:
+def review(
+    inputs: SystemReviewInput, classification: ClassificationResult, usage: list | None = None,
+) -> SystemReviewResult:
     result = llm_client.call_claude(
         SYSTEM_REVIEW_PRIMER,
         _build_user_content(inputs, classification),
         SystemReviewResult,
+        usage=usage,
     )
     result.company_or_team = inputs.company_or_team
     return result

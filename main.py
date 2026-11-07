@@ -58,8 +58,108 @@ def run_agent(query: str, supplied_material: str) -> int:
     return 0
 
 
+def _print_event(event: dict) -> None:
+    kind = event["type"]
+    if kind == "text" and event["role"] == "assistant":
+        print(f"\nAdvisor: {event['text']}")
+    elif kind == "plan":
+        marks = {"done": "x", "doing": ">", "failed": "!", "skipped": "-", "todo": " "}
+        print("\n  Plan: " + " | ".join(f"[{marks.get(s['status'], ' ')}] {s['step']}" for s in event["steps"]))
+    elif kind == "step":
+        print(f"  {'·' if event['ok'] else '✗'} {event['tool']}: {event['target'][:70]} {event['outcome'][:90]}".rstrip())
+    elif kind == "card":
+        print(f"  [{event['card']} card ready{': ' + event['name'] if event.get('name') else ''}]")
+    elif kind == "ask":
+        options = f" Options: {', '.join(event['options'])}" if event.get("options") else ""
+        print(f"\nAdvisor asks: {event['question']}{options}")
+    elif kind == "notice":
+        print(f"  Note: {event['text']}")
+    elif kind == "usage":
+        m = event["message"]
+        print(f"  (Tokens this message: {m['input']:,} in, {m['output']:,} out, {m['cache_read']:,} cached. "
+              f"{m['weighted'] / m['limit']:.0%} of the cap.)")
+
+
+def run_chat(business_name: str = "") -> int:
+    """A conversation with the Advisor in the terminal. Type 'quit' to stop."""
+    from box3_advisor import advisor, llm_client, store
+
+    if not llm_client.has_api_key():
+        print("ANTHROPIC_API_KEY isn't set. Add it to .env first.", file=sys.stderr)
+        return 1
+    conv = advisor.Conversation()
+    if business_name:
+        match = next((b for b in store.list_businesses() if b["name"].lower() == business_name.lower()), None)
+        if not match:
+            print(f"No saved business called {business_name!r}.", file=sys.stderr)
+            return 1
+        conv.business_id = match["business_id"]
+    print(f"Box 3 Advisor ({llm_client.agent_model()}). Type 'quit' to stop.")
+    while True:
+        try:
+            message = input("\nYou: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            break
+        if message.lower() in ("quit", "exit"):
+            break
+        while message:
+            try:
+                advisor.respond(conv, message, _print_event)
+            except RuntimeError as e:
+                print(f"\nFailed: {e}", file=sys.stderr)
+                break
+            message = ""
+            for action in conv.open_pending():
+                print(f"\n  Confirm? {action['summary']}")
+                for name, value in action["payload"].get("fields", {}).items():
+                    print(f"    {name}: {value}")
+                answer = input("  Save this? [y/n] ").strip().lower()
+                message = advisor.resolve_pending(conv, action["id"], answer.startswith("y"))
+    print(f"\nConversation saved: {conv.title}")
+    return 0
+
+
+def run_watch() -> int:
+    """Checks every watched subject and prints what changed."""
+    from box3_advisor import llm_client, store, watch
+
+    if not llm_client.has_api_key():
+        print("ANTHROPIC_API_KEY isn't set. Add it to .env first.", file=sys.stderr)
+        return 1
+    watches = watch.list_watches()
+    if not watches:
+        print("The watchlist is empty. Ask the Advisor to watch a subject.")
+        return 0
+    for w in watches:
+        business = store.get_business(w["business_id"]) if w["business_id"] else None
+        print(f"\nChecking {w['subject']} ...")
+        try:
+            report = watch.check_watch(w, business)
+        except RuntimeError as e:
+            print(f"  Failed: {e}", file=sys.stderr)
+            continue
+        print(f"  {report.headline}")
+        for s in report.new_signals:
+            print(f"  + [{s.strength}] {s.signal} ({', '.join(s.citations)})")
+        for item in report.getting_stronger:
+            print(f"  ^ {item}")
+        for item in report.gone_quiet:
+            print(f"  - {item}")
+        if report.reassess:
+            print("  Worth reassessing the Box call or value score.")
+    return 0
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Box 3 Advisor research tool")
+    if "--watch" in sys.argv:
+        return run_watch()
+    if "--chat" in sys.argv:
+        chat = argparse.ArgumentParser(description="Talk to the Box 3 Advisor agent")
+        chat.add_argument("--chat", action="store_true")
+        chat.add_argument("--business", default="", help="Name of a saved business to work for")
+        return run_chat(chat.parse_args().business)
+
+    parser = argparse.ArgumentParser(description="Box 3 Advisor research tool. Use --chat to talk to the agent.")
     parser.add_argument("query", help="Technology, product, or company initiative to assess")
     parser.add_argument("--no-sec", action="store_true", help="Skip SEC EDGAR search")
     parser.add_argument("--no-arxiv", action="store_true", help="Skip arXiv search")

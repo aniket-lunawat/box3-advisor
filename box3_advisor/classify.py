@@ -34,6 +34,7 @@ def classify_with_evidence(
     business: BusinessProfile | None = None,
     kind: SubjectKind = "technology",
     details: str = "",
+    usage: list | None = None,
 ) -> tuple[ClassificationResult, str]:
     """Runs Step 1 and returns the result plus the Markdown dossier behind it."""
     if bundle is None:
@@ -52,6 +53,7 @@ def classify_with_evidence(
             context=context_block(business, kind, details),
         ),
         response_model=ClassificationResult,
+        usage=usage,
     )
     result.subject = query
     return result, dossier.build_dossier(bundle, supplied_material)

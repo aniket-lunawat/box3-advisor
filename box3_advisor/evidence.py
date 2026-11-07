@@ -8,6 +8,7 @@ what the checker compares each claim against.
   W web and news     S SEC filing      A arXiv paper     O OpenAlex trend
   L built-in library summary          C course material
   U a file the user supplied with a request
+  B the user's business profile, so facts about the business can be cited too
 """
 
 from __future__ import annotations
@@ -20,12 +21,12 @@ from .library import Passage
 from .research import Signal
 
 EXCERPT_CHARS = 1500
-CITATION = re.compile(r"\b([WSAOLCU])(\d{1,4})\b")
+CITATION = re.compile(r"\b([WSAOLCUB])(\d{1,4})\b")
 
 _SIGNAL_PREFIX = {"web": "W", "sec_edgar": "S", "arxiv": "A", "openalex": "O", "supplied": "U"}
 PREFIX_LABELS = {
     "W": "web", "S": "SEC filing", "A": "arXiv paper", "O": "OpenAlex",
-    "L": "built-in summary", "C": "course material", "U": "your file",
+    "L": "built-in summary", "C": "course material", "U": "your file", "B": "business profile",
 }
 
 
@@ -90,6 +91,23 @@ class EvidenceRegistry:
             prefix, ("passage", passage.key), title=passage.label, excerpt=passage.text[:EXCERPT_CHARS],
             page=passage.page, source=passage.key,
         )
+
+    def add_business(self, business) -> str:
+        """The profile as one evidence item. Re-adding it refreshes the text."""
+        from .business import VALUE_FIELDS
+
+        names = ["industry", "what_it_does", "structure", "management_model", "objectives", "current_problem", *VALUE_FIELDS]
+        lines = []
+        for name in names:
+            value = getattr(business, name)
+            if value:
+                shown = "; ".join(value) if isinstance(value, list) else value
+                lines.append(f"{name.replace('_', ' ')} ({business.status(name)}): {shown}")
+        text = "\n".join(lines)
+        item_id = self._add("B", ("business", business.name), title=f"Business profile: {business.name}",
+                            excerpt=text, source="business profile")
+        self.items[item_id].excerpt = text
+        return item_id
 
     def add_supplied(self, name: str, text: str) -> str:
         return self._add("U", ("supplied", name), title=name, excerpt=text[:EXCERPT_CHARS], source=name)
