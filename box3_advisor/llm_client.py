@@ -145,6 +145,19 @@ def _with_retry_note(user_content: str, problem: str) -> str:
     )
 
 
+def _system_blocks(system_prompt: str, cached_context: str):
+    """
+    With shared context (the same evidence for several calls in a row), the context
+    goes in a cached system block, so later calls read it from the cache cheaply.
+    """
+    if not cached_context:
+        return system_prompt
+    return [
+        {"type": "text", "text": system_prompt},
+        {"type": "text", "text": cached_context, "cache_control": {"type": "ephemeral"}},
+    ]
+
+
 def call_claude(
     system_prompt: str,
     user_content: str,
@@ -153,6 +166,7 @@ def call_claude(
     max_retries: int = 2,
     check: Callable[[ModelT], None] | None = None,
     usage: list | None = None,
+    cached_context: str = "",
 ) -> ModelT:
     """
     Calls Claude and returns its answer validated against `response_model`.
@@ -192,7 +206,7 @@ def call_claude(
         request = dict(
             model=model,
             max_tokens=MAX_TOKENS,
-            system=system_prompt + _TOOL_INSTRUCTION,
+            system=_system_blocks(system_prompt + _TOOL_INSTRUCTION, cached_context),
             messages=messages,
             tools=[tool],
         )

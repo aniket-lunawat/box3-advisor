@@ -150,7 +150,73 @@ def run_watch() -> int:
     return 0
 
 
+def _print_investigation_event(event: dict) -> None:
+    kind = event["type"]
+    if kind == "card" and event["card"] == "entity":
+        e = event["entity"]
+        alts = f" (could also mean: {', '.join(e['alternatives'])})" if e["alternatives"] else ""
+        print(f"  = Identified: {e['canonical_name']}, {e['kind']}, {e['confidence']} confidence{alts}")
+    elif kind == "card" and event["card"] == "findings":
+        for f in event["findings"]:
+            print(f"  + {f['id']} [{f['claim_type']}] {f['statement'][:110]} ({', '.join(f['citations'])})")
+    elif kind == "card" and event["card"] == "gaps":
+        for g in event["gaps"]:
+            print(f"  ? {g['id']} gap ({g['action']}): {g['gap'][:110]}")
+    elif kind == "card" and event["card"] == "opportunities":
+        for o in event["opportunities"]:
+            print(f"  * {o['id']} {o['title'][:70]}: {o['quality']}/125, adoption {o['existing_adoption']}")
+    elif kind == "card" and event["card"] == "decisions":
+        for d in event["decisions"]:
+            print(f"  > {d['id']} {d['decision']}: {d['reason'][:100]}")
+    elif kind == "step" and not event["tool"].startswith(("research ·", "report")):
+        why = f"\n      why: {event['why'][:160]}" if event.get("why") else ""
+        print(f"  {'·' if event['ok'] else '✗'} {event['tool']}: {event['target'][:70]} -> {event['outcome'][:100]}{why}")
+    elif kind == "step" and event["tool"] == "report":
+        print(f"    report: {event['target']}")
+    else:
+        _print_event(event)
+
+
+def run_investigation(target: str, context_path: str = "") -> int:
+    """Investigates a company or product from its name alone, and saves the trace and report."""
+    from box3_advisor import investigation, llm_client
+
+    if not llm_client.has_api_key():
+        print("ANTHROPIC_API_KEY isn't set. Add it to .env first.", file=sys.stderr)
+        return 1
+    context = ""
+    if context_path:
+        path = pathlib.Path(context_path)
+        try:
+            context, _ = combine_documents([(path.name, path.read_bytes())])
+        except (OSError, DocumentError) as e:
+            print(f"Couldn't read {context_path}: {e}", file=sys.stderr)
+            return 1
+    print(f"Investigating {target!r} (agent: {llm_client.agent_model()}, research: {llm_client.current_model()}) ...")
+    try:
+        conv, result = investigation.investigate(target, context, _print_investigation_event)
+    except RuntimeError as e:
+        print(f"\nFailed: {e}", file=sys.stderr)
+        return 1
+    paths = investigation.save_outputs(conv)
+    print(f"\nEnded by: {result.ended_by}. Report status: {conv.task.get('report_status')}.")
+    for name, path in paths.items():
+        print(f"{name.capitalize()}: {path}")
+    print(f"Conversation saved as {conv.conversation_id}; continue it in the dashboard.")
+    return 0
+
+
 def main() -> int:
+    # Windows consoles default to a code page that can't print every character.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    if "--investigate" in sys.argv:
+        inv = argparse.ArgumentParser(description="Investigate a company or product from its name alone")
+        inv.add_argument("--investigate", required=True, metavar="NAME")
+        inv.add_argument("--context", default="", help="Optional file of confidential business context")
+        a = inv.parse_args()
+        return run_investigation(a.investigate, a.context)
     if "--watch" in sys.argv:
         return run_watch()
     if "--chat" in sys.argv:

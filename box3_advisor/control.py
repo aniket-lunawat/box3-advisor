@@ -50,6 +50,17 @@ TOOL_TIERS: dict[str, Tier] = {
     "get_run": "read",
     "watch_subject": "confirm",
     "check_watchlist": "record",
+    # Investigation tools. They record the agent's own work, never the user's data.
+    "identify_entity": "record",
+    "record_findings": "record",
+    "note_gaps": "record",
+    "check_existing_adoption": "record",
+    "record_opportunities": "record",
+    "decide_opportunities": "record",
+    "write_intelligence_report": "record",
+    "get_report_section": "read",
+    "recall_investigations": "read",
+    "record_user_decision": "record",
 }
 
 MAX_FAILURES_PER_CALL = 2
@@ -159,13 +170,15 @@ class PrivacyGuard:
     profile fields. Anything the user put in the subject themselves is allowed.
     """
 
-    def __init__(self, business=None, subject: str = ""):
+    def __init__(self, business=None, subject: str = "", extra_private: str = ""):
         subject_words = " ".join(_words(subject))
         name = (getattr(business, "name", "") or "").strip().lower()
         self.name = name if len(name) >= 3 and name not in subject.lower() else ""
         private: set[str] = set()
         for name_ in PRIVATE_FIELDS:
             private |= _phrases(_field_text(getattr(business, name_, "")))
+        # Confidential context the user uploaded or typed for an investigation.
+        private |= _phrases(extra_private)
         self.phrases = {p for p in private if p not in subject_words}
 
     def check(self, query: str) -> str | None:
@@ -183,6 +196,14 @@ class PrivacyGuard:
                 "which must stay private. Describe the industry or problem in general terms instead."
             )
         return None
+
+
+def _list_summary(tool_input: dict) -> str:
+    """For tools that take a list (findings, gaps, opportunities), say how many items."""
+    for name, value in tool_input.items():
+        if isinstance(value, list) and value:
+            return f"{len(value)} {name}"
+    return ""
 
 
 def call_key(tool: str, tool_input: dict) -> str:
@@ -282,8 +303,8 @@ class Controller:
             self.failures[key] = self.failures.get(key, 0) + 1
         target = str(
             tool_input.get("query") or tool_input.get("question") or tool_input.get("subject")
-            or tool_input.get("topic") or tool_input.get("field")
-            or tool_input.get("key") or ""
+            or tool_input.get("topic") or tool_input.get("field") or tool_input.get("technology")
+            or tool_input.get("canonical_name") or tool_input.get("key") or _list_summary(tool_input)
         )[:200]
         entry = ActivityEntry(
             at=datetime.now(timezone.utc).isoformat(), tool=tool, tier=TOOL_TIERS.get(tool, "read"),

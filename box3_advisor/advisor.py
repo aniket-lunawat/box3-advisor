@@ -125,6 +125,8 @@ class Conversation:
     details: str = ""
     supplied_text: str = ""
     failures: dict[str, int] = field(default_factory=dict)  # Failed calls, across messages
+    mode: str = "advisor"  # "advisor" (conversation) or "investigation" (name-only research)
+    task: dict = field(default_factory=dict)  # Investigation task state (see investigation.py)
 
     def to_json(self) -> str:
         data = asdict(self)
@@ -232,18 +234,28 @@ def respond(
     model = model or llm_client.agent_model()
     client = client or anthropic.Anthropic()
     business = store.get_business(conv.business_id, db_path) if conv.business_id else None
-    controller = Controller(limits, PrivacyGuard(business, ""), conv.state, conv.failures)
+    if conv.mode == "investigation":
+        from . import investigation as mode
+    else:
+        mode = None
+    privacy = mode.privacy_guard(conv) if mode else PrivacyGuard(business, "")
+    controller = Controller(limits or (mode.default_limits() if mode else None), privacy, conv.state, conv.failures)
 
     def emit(event: dict) -> None:
         conv.events.append(event)
         if on_event:
-            on_event(event)
+            try:
+                on_event(event)
+            except Exception as e:  # noqa: BLE001 - a display problem must never stop the agent
+                conv.events.append({"type": "notice", "text": f"Couldn't display an update: {type(e).__name__}"})
 
     ctx = advisor_tools.ToolContext(conv, controller, emit, db_path)
     emit({"type": "text", "role": "user", "text": user_text})
-    conv.messages.append({"role": "user", "content": f"{_context_note(conv, business)}\n\n{user_text}"})
-    system = [{"type": "text", "text": SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}}]
-    tools = tools_for_api()
+    note = mode.context_note(conv, controller) if mode else _context_note(conv, business)
+    conv.messages.append({"role": "user", "content": f"{note}\n\n{user_text}"})
+    system = [{"type": "text", "text": mode.SYSTEM_PROMPT if mode else SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}}]
+    tools = mode.tools_for_api() if mode else tools_for_api()
+    handlers = mode.HANDLERS if mode else advisor_tools.HANDLERS
     final_text, ended_by = "", "answer"
 
     while True:
@@ -289,7 +301,7 @@ def respond(
         why = " ".join(texts)[:300]
         results, stop_after = [], None
         for block in tool_uses:
-            result = advisor_tools.execute(ctx, block["name"], block["input"], why)
+            result = advisor_tools.execute(ctx, block["name"], block["input"], why, handlers)
             results.append({
                 "type": "tool_result", "tool_use_id": block["id"], "content": result.text,
                 **({"is_error": True} if not result.ok else {}),

@@ -283,8 +283,8 @@ def run_research(ctx: ToolContext, args: dict) -> ToolResult:
     subject = args.get("subject", "").strip() or ctx.controller.state.subject
     question = args.get("question", "").strip()
     business = ctx.business
-    # In the Advisor, nothing private is allowed in a search, whoever wrote it.
-    guard = PrivacyGuard(business, "")
+    # Nothing private is allowed in a search, whoever wrote it.
+    guard = ctx.controller.privacy if ctx.conversation.mode == "investigation" else PrivacyGuard(business, "")
     blocked = guard.check(subject)
     if blocked:
         return ToolResult(blocked, ok=False)
@@ -293,9 +293,12 @@ def run_research(ctx: ToolContext, args: dict) -> ToolResult:
         ctx.emit({"type": "step", "tool": f"research · {step.tool}", "target": step.target, "outcome": step.outcome,
                   "ok": not step.outcome.startswith(("Failed", "Skipped"))})
 
+    investigating = ctx.conversation.mode == "investigation"
     run = agent.run_research(
-        subject, ctx.conversation.supplied_text, business=business, kind=ctx.conversation.kind,
-        on_step=on_step, question=question, privacy=guard, max_tool_calls=RESEARCH_TOOL_CALLS,
+        subject, "" if investigating else ctx.conversation.supplied_text, business=business,
+        kind=ctx.conversation.kind, on_step=on_step, question=question, privacy=guard,
+        max_tool_calls=RESEARCH_TOOL_CALLS,
+        system_prompt=agent.INVESTIGATION_PROMPT if investigating else None,
     )
     ctx.controller.budget.add_counts(run.input_tokens, run.output_tokens)
     before = set(ctx.conversation.evidence.items)
@@ -326,7 +329,7 @@ def run_research(ctx: ToolContext, args: dict) -> ToolResult:
 
 def research_trend(ctx: ToolContext, args: dict) -> ToolResult:
     topic = args.get("topic", "").strip()
-    blocked = PrivacyGuard(ctx.business, "").check(topic)
+    blocked = ctx.controller.privacy.check(topic) or PrivacyGuard(ctx.business, "").check(topic)
     if blocked:
         return ToolResult(blocked, ok=False)
     counts, signal = research.search_openalex_trend(topic)
@@ -648,15 +651,18 @@ HANDLERS: dict[str, Callable[[ToolContext, dict], ToolResult]] = {
 assert {t["name"] for t in TOOLS} == set(HANDLERS), "every tool needs a handler"
 
 
-def execute(ctx: ToolContext, name: str, args: dict, why: str = "") -> ToolResult:
+def execute(ctx: ToolContext, name: str, args: dict, why: str = "", handlers: dict | None = None) -> ToolResult:
     """Runs one tool call through the control layer, and logs it."""
+    handlers = handlers if handlers is not None else HANDLERS
     refusal = ctx.controller.before(name, args)
     if refusal:
         ctx.controller.record(name, args, f"Refused: {refusal}", ok=False, why=why)
-        ctx.emit({"type": "step", "tool": name, "target": "", "outcome": f"Refused: {refusal}", "ok": False})
+        ctx.emit({"type": "step", "tool": name, "target": "", "outcome": f"Refused: {refusal}", "ok": False, "why": why})
         return ToolResult(refusal, ok=False)
     try:
-        result = HANDLERS[name](ctx, args)
+        if name not in handlers:
+            raise ValueError(f"The tool {name} isn't available here.")
+        result = handlers[name](ctx, args)
     except (llm_client.LLMError, RuntimeError, ValueError, OSError) as e:
         result = ToolResult(f"That failed: {e}", ok=False)
     except Exception as e:  # noqa: BLE001 - a broken tool shouldn't end the conversation
@@ -664,5 +670,5 @@ def execute(ctx: ToolContext, name: str, args: dict, why: str = "") -> ToolResul
     entry = ctx.controller.record(name, args, result.text.splitlines()[0] if result.text else "", ok=result.ok, why=why)
     if name not in ("update_plan", "ask_user"):
         ctx.emit({"type": "step", "tool": name, "target": entry.target, "outcome": _short(entry.outcome, 160),
-                  "ok": result.ok})
+                  "ok": result.ok, "why": entry.why})
     return result

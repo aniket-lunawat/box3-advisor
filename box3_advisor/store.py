@@ -78,6 +78,18 @@ CREATE TABLE IF NOT EXISTS conversations (
     business_id TEXT,
     data_json TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS intelligence_reports (
+    report_id TEXT PRIMARY KEY,
+    conversation_id TEXT,
+    created_at TEXT NOT NULL,
+    entity_name TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    report_json TEXT NOT NULL,
+    check_json TEXT NOT NULL,
+    evidence_json TEXT NOT NULL,
+    task_json TEXT NOT NULL,
+    rounds INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS financial_models (
     run_id TEXT PRIMARY KEY,
     classification_run_id TEXT NOT NULL,
@@ -286,6 +298,48 @@ def get_conversation(conversation_id: str, db_path: Path | None = None):
 def delete_conversation(conversation_id: str, db_path: Path | None = None) -> None:
     with closing(_connect(db_path)) as conn, conn:
         conn.execute("DELETE FROM conversations WHERE conversation_id = ?", (conversation_id,))
+
+
+def save_intelligence_report(checked, registry: EvidenceRegistry, task: dict, conversation_id: str | None = None,
+                             db_path: Path | None = None) -> str:
+    """Saves an investigation's report with its checker results, evidence and task state."""
+    report = checked.report
+    recs = report.recommendations.recommendations
+    summary = "; ".join(f"{r.rank}. {r.title}" for r in recs[:3]) or "No major investment recommended"
+    report_id = uuid.uuid4().hex
+    with closing(_connect(db_path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO intelligence_reports VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (report_id, conversation_id, _now(), report.brief.entity_name, summary, report.model_dump_json(),
+             json.dumps(checked.check.to_dict()), json.dumps(registry.to_dict()), json.dumps(task), checked.rounds),
+        )
+    return report_id
+
+
+def get_intelligence_report(report_id: str, db_path: Path | None = None) -> dict | None:
+    from .intelligence_report import IntelligenceReport, ReportCheckResult
+
+    with closing(_connect(db_path)) as conn:
+        row = conn.execute("SELECT * FROM intelligence_reports WHERE report_id = ?", (report_id,)).fetchone()
+    if row is None:
+        return None
+    return {
+        "report_id": row["report_id"], "conversation_id": row["conversation_id"], "created_at": row["created_at"],
+        "report": IntelligenceReport.model_validate_json(row["report_json"]),
+        "check": ReportCheckResult.from_dict(json.loads(row["check_json"])),
+        "evidence": EvidenceRegistry.from_dict(json.loads(row["evidence_json"])),
+        "task": json.loads(row["task_json"]), "rounds": row["rounds"],
+    }
+
+
+def list_intelligence_reports(db_path: Path | None = None, name: str = "") -> list[dict]:
+    with closing(_connect(db_path)) as conn:
+        rows = conn.execute(
+            "SELECT report_id, conversation_id, created_at, entity_name, summary FROM intelligence_reports "
+            "WHERE ? = '' OR lower(entity_name) LIKE '%' || lower(?) || '%' ORDER BY created_at DESC",
+            (name, name),
+        ).fetchall()
+    return [dict(r) for r in rows]
 
 
 def _latest(conn: sqlite3.Connection, table: str, classification_run_id: str):
