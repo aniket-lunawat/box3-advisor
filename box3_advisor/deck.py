@@ -483,3 +483,68 @@ def build_deck(
     output = io.BytesIO()
     deck.prs.save(output)
     return output.getvalue()
+
+
+def build_intelligence_deck(report, check=None, today: date | None = None) -> bytes:
+    """
+    The investigation's report as slides. `report` is an intelligence_report.IntelligenceReport.
+    It repeats the stored report without another AI call; long text flows onto extra slides.
+    """
+    from .intelligence_report import ADOPTION_LABELS, CLAIM_TYPE_LABELS, ROADMAP_LABELS
+
+    def claim(c) -> str:
+        return f"{clean(c.text)} [{CLAIM_TYPE_LABELS[c.claim_type]}{': ' + ', '.join(c.citations) if c.citations else ''}]"
+
+    def bullet_slides(title: str, items: list[str], pt: int = 14) -> None:
+        items = [i for i in items if i]
+        if not items:
+            return
+        pages = paginate(items, CONTENT_W - 0.25, CONTENT_H, pt)
+        for i, page in enumerate(pages):
+            slide = deck.slide(_paged_title(title, i, len(pages)))
+            deck.bullets(slide, MARGIN, CONTENT_TOP, CONTENT_W, CONTENT_H, page, pt)
+
+    deck = _Deck()
+    b, t, r, cl = report.brief, report.technology, report.recommendations, report.closing
+    slide = deck.slide(f"{clean(b.entity_name)}: strategic intelligence", dark=True)
+    deck.text(slide, MARGIN, CONTENT_TOP, CONTENT_W, 1.0, "Box 3 Advisor · Autonomous Business & Technology Intelligence", 18, WHITE)
+    deck.text(slide, MARGIN, CONTENT_TOP + 1.0, CONTENT_W, 0.6, (today or date.today()).strftime("%B %d, %Y").replace(" 0", " "), 14, MINT)
+    if check is not None:
+        deck.text(slide, MARGIN, CONTENT_TOP + 1.7, CONTENT_W, 0.6,
+                  f"{len(check.verdicts)} claims checked against their sources; {check.share_supported():.0%} fully supported.", 14, MINT)
+    bullet_slides("Executive brief", [claim(b.overview)] + [f"Priority: {clean(p)}" for p in b.priorities]
+                  + [claim(c) for c in b.challenges])
+    bullet_slides("The business today", [claim(c) for c in b.current_position + b.business_model + b.products_and_operations
+                                         + b.customers_and_markets + b.competitors + b.financial_snapshot])
+    bullet_slides("Technology landscape", [
+        f"{clean(x.name)} ({x.maturity}; {ADOPTION_LABELS[x.existing_adoption].lower()}): {claim(x.relevance)}"
+        for x in t.technologies])
+    bullet_slides("Strategic opportunity map", [f"Box 1 (improve the present): {clean(i)}" for i in t.opportunity_map.box_1]
+                  + [f"Box 2 (abandon): {clean(i)}" for i in t.opportunity_map.box_2]
+                  + [f"Box 3 (create the future): {clean(i)}" for i in t.opportunity_map.box_3])
+    if r.no_major_investment:
+        bullet_slides("No major technology investment is justified now", [clean(r.no_investment_reason)], 18)
+    for rec in r.recommendations:
+        bullet_slides(f"Recommendation {rec.rank}: {clean(rec.title)[:60]}", [
+            f"Box {rec.box} · {clean(rec.technology)} · feasibility {rec.feasibility} · confidence {rec.confidence}",
+            f"Problem: {claim(rec.business_problem)}", f"Rationale: {claim(rec.rationale)}",
+            f"Expected benefits: {clean(rec.expected_benefits)}", f"Risks: {'; '.join(clean(x) for x in rec.risks)}",
+        ])
+    for bp in report.blueprints:
+        bullet_slides(f"How to implement recommendation {bp.recommendation_rank}", [
+            f"What: {clean(bp.what)}", f"Where: {clean(bp.where)}", f"How it works: {clean(bp.how_it_works)}",
+            f"When: {clean(bp.when)}", f"Who: {clean(bp.who)}", f"Cost: {clean(bp.cost)}", f"Benefit: {clean(bp.benefit)}",
+            f"Build, buy or partner: {bp.build_buy_partner.choice}. {clean(bp.build_buy_partner.reason)}",
+            f"Pilot: {clean(bp.pilot_design)}", f"Assumptions (not verified): {'; '.join(clean(a) for a in bp.assumptions)}",
+        ], 12)
+    bullet_slides("Implementation roadmap", [
+        f"{ROADMAP_LABELS[p.phase]}: {'; '.join(clean(m) for m in p.milestones)}. Owner: {clean(p.owner)}. "
+        f"Go/no-go: {clean(p.go_no_go)}" for p in cl.roadmap], 13)
+    bullet_slides("Outlook (forecasts, not facts)", [f"{o.horizon.replace('_', ' ')}: {clean(o.scenario)}" for o in cl.outlook])
+    bullet_slides("Limitations", [clean(x) for x in cl.limitations]
+                  + ([f"Still flagged by the checker: {clean(p)}" for p in check.problems()] if check else []))
+    slide = deck.slide("Final recommendation", dark=True)
+    deck.bullets(slide, MARGIN, CONTENT_TOP, CONTENT_W, CONTENT_H, [clean(cl.final_recommendation)], 20, WHITE)
+    output = io.BytesIO()
+    deck.prs.save(output)
+    return output.getvalue()

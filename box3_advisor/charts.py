@@ -16,7 +16,8 @@ import pandas as pd
 from . import finance
 from .finance import FinancialModel
 
-BLUE, ORANGE, AQUA = "#2a78d6", "#eb6834", "#1baf7a"
+# The data-viz skill's categorical slots 1 to 3, in their dark-mode steps (validated on a dark surface).
+BLUE, ORANGE, AQUA = "#3987e5", "#d95926", "#199e70"
 BOX_COLORS = {1: BLUE, 2: ORANGE, 3: AQUA}
 BOX_NAMES = {1: "Box 1: Manage the present", 2: "Box 2: Abandon the past", 3: "Box 3: Create the future"}
 SCENARIO_COLORS = {"Downside": ORANGE, "Base": BLUE, "Upside": AQUA}
@@ -30,11 +31,11 @@ SOURCE_NAMES = {
 }
 LEVELS = ["low", "medium", "high"]
 
-INK = "#4a4d55"
-MUTED = "#6e717a"
-GRID = "#e4e4df"
-BASELINE = "#c3c2b7"
-SURFACE = "#fafaf7"
+INK = "#cbd5e1"
+MUTED = "#64748b"
+GRID = "#1e293b"
+BASELINE = "#334155"
+SURFACE = "#0f172a"
 
 
 def _style(chart: alt.TopLevelMixin) -> alt.TopLevelMixin:
@@ -220,8 +221,8 @@ def signal_source_chart(weak_signals: list[str]) -> alt.TopLevelMixin | None:
 # Single-series charts use one neutral tone, with the accent marking what matters most,
 # and always a text label, so nothing depends on color alone.
 
-ACCENT = "#0f6b66"
-NEUTRAL = "#a3a6ad"
+ACCENT = "#00f2fe"
+NEUTRAL = "#475569"
 STATUS = {"supported": "#0ca30c", "partly_supported": "#fab219", "outdated": "#ec835a", "not_supported": "#d03b3b"}
 LEVEL_INDEX = {"low": 0, "medium": 1, "high": 2}
 
@@ -309,7 +310,7 @@ def impact_effort_chart(changes) -> alt.TopLevelMixin | None:
                         legend=alt.Legend(orient="top", direction="horizontal", title=None)),
         tooltip=["Change:N", "Box:N", "Effort:N", "Impact:N", "Ready:N"],
     )
-    numbers = alt.Chart(data).mark_text(color="#ffffff", fontSize=12, fontWeight="bold").encode(**enc, text="Number:N")
+    numbers = alt.Chart(data).mark_text(color="#0b0f19", fontSize=12, fontWeight="bold").encode(**enc, text="Number:N")
     rules = pd.DataFrame({"at": [0.5, 1.5]})
     grid = alt.Chart(rules).mark_rule(color=GRID).encode(x="at:Q") + alt.Chart(rules).mark_rule(color=GRID).encode(y="at:Q")
     return _style((grid + dots + numbers).properties(height=300, width="container"))
@@ -345,3 +346,96 @@ def verdict_counts(verdicts) -> pd.DataFrame:
 
     rows = [{"Verdict": VERDICT_LABELS[k], "Key": k, "Claims": sum(v.verdict == k for v in verdicts)} for k in VERDICT_LABELS]
     return pd.DataFrame([r for r in rows if r["Claims"]])
+
+
+# --- Investigation charts -----------------------------------------------------------------
+# Built only from the agent's recorded opportunities and report: nothing is invented to fill a chart.
+
+DECISION_LABELS = {"prioritize": "Prioritized", "deprioritize": "Deprioritized", "reject": "Rejected", "undecided": "Undecided"}
+
+
+def opportunity_ranking_data(opportunities: list[dict]) -> pd.DataFrame:
+    rows = [{
+        "Opportunity": f"{o['id']} {o['title'][:60]}", "Quality": o["quality"],
+        "Decision": DECISION_LABELS.get(o.get("decision", "undecided"), "Undecided"),
+        "Scores": f"importance {o['problem_importance']} x capability {o['capability']} x feasibility {o['feasibility']}",
+        "Adoption": o["existing_adoption"].replace("_", " "), "Box": f"Box {o['box']}",
+    } for o in opportunities if not o.get("decision_reason", "").startswith("Superseded")]
+    return pd.DataFrame(rows).sort_values("Quality", ascending=False) if rows else pd.DataFrame()
+
+
+def opportunity_ranking_chart(opportunities: list[dict]) -> alt.TopLevelMixin | None:
+    """Opportunity quality out of 125, prioritized ones in the accent, with the decision as a text label."""
+    data = opportunity_ranking_data(opportunities)
+    if data.empty:
+        return None
+    order = list(data["Opportunity"])  # Already sorted by quality, best first
+    base = alt.Chart(data).encode(
+        y=alt.Y("Opportunity:N", sort=order, title=None,
+                axis=alt.Axis(domain=False, ticks=False, labelColor=INK, labelLimit=320, labelOverlap=False)),
+        x=alt.X("Quality:Q", scale=alt.Scale(domain=[0, 125]), title="Opportunity quality (out of 125)",
+                axis=alt.Axis(values=[0, 25, 50, 75, 100, 125])),
+        tooltip=["Opportunity:N", "Quality:Q", "Scores:N", "Decision:N", "Adoption:N", "Box:N"],
+    )
+    bars = base.mark_bar(cornerRadiusEnd=4, height=16).encode(
+        color=alt.condition("datum.Decision == 'Prioritized'", alt.value(ACCENT), alt.value(NEUTRAL)))
+    labels = base.mark_text(align="left", dx=6, color=INK, fontSize=11).encode(
+        text=alt.Text("label:N"),
+    ).transform_calculate(label="datum.Quality + ' · ' + datum.Decision")
+    return _style((bars + labels).properties(height=max(120, 36 * len(data)), width="container"))
+
+
+def opportunity_matrix(opportunities: list[dict]) -> alt.TopLevelMixin | None:
+    """Impact against effort, as the agent rated them. Prioritized ones are filled with the accent."""
+    live = [o for o in opportunities if not o.get("decision_reason", "").startswith("Superseded")]
+    if not live:
+        return None
+    rows, cells = [], {}
+    for o in live:
+        cell = (o["effort"], o["impact"])
+        n = cells.get(cell, 0)
+        cells[cell] = n + 1
+        rows.append({
+            "Opportunity": o["title"], "Id": o["id"].replace("OPP", ""), "Decision": DECISION_LABELS.get(o["decision"], ""),
+            "Effort": o["effort"].capitalize(), "Impact": o["impact"].capitalize(), "Quality": o["quality"],
+            "x": LEVEL_INDEX[o["effort"]] + (n % 3 - 1) * 0.15, "y": LEVEL_INDEX[o["impact"]] + (n // 3 % 3 - 1) * 0.15,
+        })
+    data = pd.DataFrame(rows)
+    expr = "datum.value == 0 ? 'Low' : datum.value == 1 ? 'Medium' : 'High'"
+    scale = alt.Scale(domain=[-0.5, 2.5], nice=False)
+    enc = dict(
+        x=alt.X("x:Q", title="Effort", scale=scale, axis=alt.Axis(values=[0, 1, 2], labelExpr=expr, grid=False)),
+        y=alt.Y("y:Q", title="Impact", scale=scale, axis=alt.Axis(values=[0, 1, 2], labelExpr=expr, grid=False)),
+    )
+    dots = alt.Chart(data).mark_circle(size=380, opacity=1, stroke=SURFACE, strokeWidth=2).encode(
+        **enc, color=alt.condition("datum.Decision == 'Prioritized'", alt.value(ACCENT), alt.value(NEUTRAL)),
+        tooltip=["Opportunity:N", "Decision:N", "Effort:N", "Impact:N", "Quality:Q"],
+    )
+    ids = alt.Chart(data).mark_text(color="#0b0f19", fontSize=10, fontWeight="bold").encode(**enc, text="Id:N")
+    rules = pd.DataFrame({"at": [0.5, 1.5]})
+    grid = alt.Chart(rules).mark_rule(color=GRID).encode(x="at:Q") + alt.Chart(rules).mark_rule(color=GRID).encode(y="at:Q")
+    return _style((grid + dots + ids).properties(height=300, width="container"))
+
+
+MATURITY_ORDER = ["emerging", "growing", "mature"]
+
+
+def maturity_chart(technologies) -> alt.TopLevelMixin | None:
+    """Each technology placed on its S-curve stage, labelled with whether the company already uses it."""
+    if not technologies:
+        return None
+    data = pd.DataFrame([{
+        "Technology": t.name[:48], "Stage": t.maturity.capitalize(), "x": MATURITY_ORDER.index(t.maturity),
+        "In use": t.existing_adoption.replace("_", " "), "Using": t.existing_adoption in ("in_use", "partial"),
+    } for t in technologies])
+    expr = "datum.value == 0 ? 'Emerging' : datum.value == 1 ? 'Growing' : 'Mature'"
+    base = alt.Chart(data).encode(
+        x=alt.X("x:Q", title="Maturity", scale=alt.Scale(domain=[-0.3, 2.3]),
+                axis=alt.Axis(values=[0, 1, 2], labelExpr=expr, grid=True)),
+        y=alt.Y("Technology:N", title=None, sort=None, axis=alt.Axis(domain=False, ticks=False, labelColor=INK, labelLimit=260)),
+        tooltip=["Technology:N", "Stage:N", alt.Tooltip("In use:N", title="Already in use?")],
+    )
+    dots = base.mark_point(size=160, filled=True, strokeWidth=2, stroke=ACCENT).encode(
+        fill=alt.condition("datum.Using", alt.value(ACCENT), alt.value(SURFACE)))
+    labels = base.mark_text(align="left", dx=12, color=MUTED, fontSize=11).encode(text="In use:N")
+    return _style((dots + labels).properties(height=max(120, 34 * len(data)), width="container"))

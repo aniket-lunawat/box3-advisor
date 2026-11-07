@@ -10,7 +10,7 @@ from __future__ import annotations
 import pandas as pd
 import streamlit as st
 
-from box3_advisor import advisor, cards, charts, control, deck, documents, dossier, finance, library, llm_client, store, ui, watch
+from box3_advisor import advisor, cards, charts, control, deck, documents, dossier, finance, insights, investigation, library, llm_client, store, ui, watch
 from box3_advisor import classify as classify_step
 from box3_advisor import roadmap as roadmap_step
 from box3_advisor import system_review as review_step
@@ -19,7 +19,7 @@ from box3_advisor.schema import DAVENPORT_STEPS, ClassificationResult
 
 st.set_page_config(page_title="Box 3 Advisor", page_icon="◆", layout="wide")
 
-PAGES = ["Advisor", "Businesses", "Analysis", "History", "About"]
+PAGES = ["Discover", "Advisor", "Businesses", "Analysis", "History", "About"]
 VIEWS = ["Result", "Review", "Roadmap", "Business case", "Deep-dive"]
 BUSINESS_CASE = {
     "make_money": "Make money",
@@ -107,7 +107,8 @@ def active_business() -> tuple[str | None, BusinessProfile | None]:
 
 def sidebar() -> None:
     with st.sidebar:
-        ui.render('<div class="brand">◆ Box 3 Advisor</div><div class="brand-sub">Innovation decisions, with evidence</div>')
+        ui.render('<div class="brand"><span class="mark">◆</span> Box 3 Advisor</div>'
+                  '<div class="brand-sub">Autonomous Business &amp; Technology Intelligence</div>')
         st.radio("Go to", PAGES, key="page", label_visibility="collapsed")
         st.divider()
         businesses = store.list_businesses()
@@ -124,6 +125,70 @@ def sidebar() -> None:
         if st.session_state.get("page") == "Advisor":
             advisor_sidebar()
         st.caption(f"Advisor: {llm_client.agent_model()} · Steps: {llm_client.current_model()}")
+
+
+# Discover: name-only investigations --------------------------------------------------------
+
+def new_investigation() -> None:
+    st.session_state.pop("investigation", None)
+    st.session_state.pop("investigation_error", None)
+
+
+def discover_page(can_call_api: bool) -> None:
+    # A saved investigation can be opened by link: ?investigation=<conversation id>
+    linked = st.query_params.get("investigation")
+    if linked and getattr(st.session_state.get("investigation"), "conversation_id", None) != linked:
+        found = store.get_conversation(linked)
+        if found and found.mode == "investigation":
+            st.session_state["investigation"] = found
+    conv = st.session_state.get("investigation")
+    if conv is None:
+        submitted = insights.discover(can_call_api)
+        if not submitted:
+            return
+        name, typed, files = submitted
+        context = typed.strip()
+        try:
+            if files:
+                text, warnings = documents.combine_documents([(f.name, f.getvalue()) for f in files])
+                context = "\n\n".join(x for x in (context, text) if x)
+                for warning in warnings:
+                    st.warning(warning)
+        except documents.DocumentError as e:
+            st.error(str(e))
+            return
+        conv = investigation.start(name, context)
+        store.save_conversation(conv)
+        st.session_state["investigation"] = conv
+        error = insights.run_live(conv, investigation.opening_message(name), advisor.respond)
+        st.session_state["investigation_error"] = error
+        st.rerun()
+        return
+
+    top, action = st.columns([5, 1.4], vertical_alignment="center")
+    action.button("New investigation", on_click=new_investigation, width="stretch")
+    error = st.session_state.get("investigation_error")
+    if error:
+        st.error(f"The investigation stopped: {error}. Everything gathered so far is saved; you can continue below.")
+    saved = store.get_intelligence_report(conv.task.get("report_run_id") or "")
+    insights.workspace(conv, saved)
+
+    st.markdown('<div class="section-label">Ask about this report</div>', unsafe_allow_html=True)
+    turns = group_turns(conv.events)
+    # The first two turns are the investigation itself, shown above as the report and its activity.
+    for i, (role, events) in enumerate(turns[2:], start=2):
+        render_turn(conv, role, events, i, i == len(turns) - 1)
+    if any(e["type"] == "notice" and "Stopped at" in e["text"] for e in conv.events[-6:]) or error:
+        st.button("Continue the investigation", type="primary",
+                  on_click=queue_message, args=("Continue the investigation from where you stopped.",))
+    message = st.chat_input("Ask a follow-up, e.g. how to implement recommendation 2...", disabled=not can_call_api)
+    message = message or st.session_state.pop("queued_message", None)
+    if message and can_call_api:
+        with st.chat_message("user", avatar=":material/person:"):
+            st.markdown(ui.md(message))
+        with st.chat_message("assistant", avatar=":material/insights:"):
+            st.session_state["investigation_error"] = insights.run_live(conv, message.strip(), advisor.respond)
+        st.rerun()
 
 
 # Advisor ---------------------------------------------------------------------------------
@@ -973,7 +1038,7 @@ def about_page() -> None:
 def main() -> None:
     ui.inject_css()
     if st.session_state.get("page") not in PAGES:
-        st.session_state["page"] = "Advisor"
+        st.session_state["page"] = "Discover"
     if "analysis_view" not in st.session_state:
         st.session_state["analysis_view"] = "Result"
     # A just-saved business becomes the active one. This has to happen before its widget is drawn.
@@ -986,7 +1051,9 @@ def main() -> None:
         st.warning("No API key found, so new analyses are off. Add `ANTHROPIC_API_KEY` to the `.env` file, then refresh.")
 
     page = st.session_state["page"]
-    if page == "Advisor":
+    if page == "Discover":
+        discover_page(can_call_api)
+    elif page == "Advisor":
         advisor_page(can_call_api)
     elif page == "Businesses":
         businesses_page()

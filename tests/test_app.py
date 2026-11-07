@@ -61,15 +61,20 @@ class Dashboard(unittest.TestCase):
         self.assertFalse(at.exception)
         return run
 
-    def test_advisor_is_the_first_page_with_both_manual_ways_in(self):
+    def test_discover_is_the_first_page(self):
         at = self.open_app()
-        self.assertEqual(at.session_state["page"], "Advisor")
+        self.assertEqual(at.session_state["page"], "Discover")
+        self.assertIn("Discover what's next for your business.", text(at))
+        self.assertIn("Generate AI Insights →", [b.label for b in at.button])
+
+    def test_advisor_page_has_both_manual_ways_in(self):
+        at = self.open_app(page="Advisor")
         self.assertIn("Scan a technology", [b.label for b in at.button])
         self.assertIn("Set up my business", [b.label for b in at.button])
         self.assertEqual(len(at.chat_input), 1)
 
     def test_sidebar_always_shows_a_real_choice(self):
-        at = self.open_app()
+        at = self.open_app(page="Advisor")
         self.assertEqual(at.sidebar.selectbox[0].value, "none")
         button(at, "Scan a technology").click().run()
         self.assertFalse(at.exception)
@@ -83,7 +88,7 @@ class Dashboard(unittest.TestCase):
 
     def test_every_page_loads(self):
         at = self.open_app()
-        for page in ("Businesses", "Analysis", "History", "About", "Advisor"):
+        for page in ("Businesses", "Analysis", "History", "About", "Advisor", "Discover"):
             with self.subTest(page):
                 at.session_state["page"] = page
                 at.run()
@@ -264,6 +269,7 @@ class AdvisorPage(unittest.TestCase):
 
     def app(self, conv=None):
         at = AppTest.from_file(APP, default_timeout=30)
+        at.session_state["page"] = "Advisor"
         if conv is not None:
             at.session_state["conversation"] = conv
         at.run()
@@ -384,3 +390,76 @@ class AdvisorPage(unittest.TestCase):
         self.assertFalse(at.exception)
         self.assertEqual(at.session_state["page"], "Advisor")
         self.assertEqual(at.session_state["conversation"].title, "Drone subscription")
+
+
+class DiscoverPage(unittest.TestCase):
+    """Name-only investigations in the dashboard, with the agent simulated."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(folder.cleanup)
+        for patcher in (
+            mock.patch.dict(os.environ, {"BOX3_DB_PATH": str(Path(folder.name) / "app.db")}),
+            mock.patch.object(llm_client, "has_api_key", return_value=True),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_name_only_submission_starts_an_investigation(self):
+        from box3_advisor import advisor
+
+        def fake_respond(conv, message, on_event=None, *a, **k):
+            for event in ({"type": "text", "role": "user", "text": message},
+                          {"type": "step", "tool": "identify_entity", "target": "Merck", "outcome": "Identified", "ok": True, "why": "w"},
+                          {"type": "text", "role": "assistant", "text": "Done."}):
+                conv.events.append(event)
+                on_event(event)
+            conv.task["entity"] = {"canonical_name": "Merck & Co.", "kind": "company", "confidence": "high", "alternatives": ["Merck KGaA"]}
+            store.save_conversation(conv)
+
+        at = AppTest.from_file(APP, default_timeout=30)
+        at.run()
+        at.text_input[0].set_value("Merck")
+        with mock.patch.object(advisor, "respond", side_effect=fake_respond) as respond:
+            next(b for b in at.button if b.label == "Generate AI Insights →").click().run()
+        self.assertFalse(at.exception)
+        conv = respond.call_args.args[0]
+        self.assertEqual(conv.mode, "investigation")
+        self.assertIn('Investigate "Merck"', respond.call_args.args[1])
+        self.assertIn("Merck &amp; Co.", text(at))
+        self.assertIn("could also mean: Merck KGaA", " ".join(c.value for c in at.caption))
+
+    def test_empty_name_is_rejected(self):
+        at = AppTest.from_file(APP, default_timeout=30)
+        at.run()
+        next(b for b in at.button if b.label == "Generate AI Insights →").click().run()
+        self.assertIn("Enter a company or product name", at.error[0].value)
+
+    def test_finished_report_renders_with_tabs_charts_and_downloads(self):
+        from box3_advisor import intelligence_report as ir, investigation
+        from tests.test_investigation import SIGNALS, report_data
+
+        conv = investigation.start("Merck")
+        conv.evidence.add_signals(SIGNALS)
+        conv.task["entity"] = {"canonical_name": "Merck & Co.", "kind": "company", "confidence": "high", "alternatives": []}
+        conv.task["opportunities"] = [{
+            "id": "OPP1", "title": "Scale AI trial design", "box": 1, "business_problem": "Slow", "technology": "ML",
+            "problem_importance": 5, "capability": 4, "feasibility": 4, "quality": 80, "existing_adoption": "in_use",
+            "adoption_citations": [], "impact": "high", "effort": "medium", "time_to_value": "1y", "risks": "r",
+            "citations": ["W1"], "decision": "prioritize", "decision_reason": "Biggest lever"}]
+        report = ir.IntelligenceReport(**report_data())
+        check = ir.ReportCheckResult(verdicts=[ir.ClaimVerdict(claim_id="overview", verdict="supported", note="ok")])
+        conv.task["report_run_id"] = store.save_intelligence_report(ir.CheckedReport(report, check, 1), conv.evidence, conv.task, conv.conversation_id)
+        conv.task["report_status"] = "verified"
+        conv.events = [{"type": "text", "role": "user", "text": "Investigate Merck"},
+                       {"type": "step", "tool": "research", "target": "Merck", "outcome": "ok", "ok": True, "why": "Start broad"}]
+        store.save_conversation(conv)
+        at = AppTest.from_file(APP, default_timeout=30)
+        at.session_state["investigation"] = conv
+        at.run()
+        self.assertFalse(at.exception)
+        page = text(at)
+        for expected in ("Merck &amp; Co.", "Verified by the checker", "Scale AI trial design", "Final recommendation"):
+            self.assertIn(expected, page)
+        self.assertEqual(len(at.tabs), 9)
+        self.assertEqual(len(at.get("download_button")), 3)

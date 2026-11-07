@@ -94,6 +94,33 @@ relevant excerpt into a text file and pass it with `--supplied path/to/file.txt`
 - No real financial modeling — "cost" stays qualitative (Davenport's
   make-money/save-money framing), not a dollar estimate
 
+## Discover: investigate any company or product from its name
+
+The dashboard opens on **Discover**. Enter a name, such as "Merck", and press
+**Generate AI Insights**. An autonomous agent:
+
+1. identifies what the name refers to
+2. plans its investigation and researches the business, industry, competitors,
+   challenges and current technology use
+3. checks whether the company already uses a technology before recommending it
+4. scores opportunities (problem importance x capability x feasibility), and
+   rejects weak ones
+5. writes an intelligence report with implementation blueprints, and has every
+   fact and interpretation checked against its sources
+
+You can watch it work, explore the report, download it as Markdown or
+PowerPoint with the agent's trace, and ask follow-up questions. Business context
+is optional and never goes to search services. From the terminal, run:
+
+```bash
+python main.py --investigate "Merck"
+```
+
+The design, the audit and the verification status are in
+[docs/INTELLIGENCE_AGENT.md](docs/INTELLIGENCE_AGENT.md). A real run's trace and
+report are in [docs/live-runs/](docs/live-runs/). Live evaluation cases are in
+`scripts/evaluate_investigation.py`.
+
 ## The Advisor: the app as an agent
 
 The first page of the dashboard is the **Advisor**, an agent you talk to. Ask about a

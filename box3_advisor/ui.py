@@ -22,16 +22,19 @@ BOXES = {
 
 CSS = """
 <style>
-/* Design tokens. 90% two colors (paper and ink), about 10% one accent (teal).
-   Data colors (boxes, verdicts) appear only in charts and small labelled badges. */
+/* Design tokens. Data colors (boxes, verdicts) appear only in charts and small labelled badges. */
 :root {
-  --paper:#FAFAF7; --paper-2:#F2F2EE; --surface:#FFFFFF;
-  --ink:#15171C; --ink-2:#4A4D55; --muted:#6E717A; --line:#E4E4DF; --line-2:#D3D3CC;
-  --accent:#0F6B66; --accent-ink:#FFFFFF; --accent-wash:#E6F0EF;
-  --good:#0ca30c; --warn:#b07a00; --serious:#c75a2e; --critical:#d03b3b;
+  /* 90%: dark navy foundation and neutrals. 10%: one cyan ambient accent. */
+  --paper:#0B0F19; --paper-2:#0F172A; --surface:#0F172A;
+  --ink:#FFFFFF; --ink-2:#CBD5E1; --muted:#64748B; --line:#1E293B; --line-2:#334155;
+  --accent:#00F2FE; --accent-ink:#0B0F19; --accent-wash:rgba(0,242,254,.08);
+  --good:#0ca30c; --warn:#fab219; --serious:#ec835a; --critical:#e66767;
   --s1:4px; --s2:8px; --s3:12px; --s4:16px; --s5:24px; --s6:32px; --s7:48px;
-  --r1:8px; --r2:14px; --shadow:0 1px 2px rgba(21,23,28,.04), 0 4px 16px rgba(21,23,28,.05);
+  --r1:8px; --r2:14px; --shadow:0 10px 30px -15px rgba(0,0,0,.6);
+  --glow:0 10px 30px -15px rgba(0,242,254,.15);
 }
+.ambient-glow-border { border-left: 3px solid var(--accent) !important; box-shadow: -10px 0 20px -5px rgba(0,242,254,.25); }
+.ambient-glow-card { box-shadow: var(--glow); }
 html, body, [data-testid="stApp"] { background: var(--paper); color: var(--ink); }
 .block-container { padding-top: 3.2rem; max-width: 1120px; }
 h1, h2, h3, h4 { color: var(--ink); letter-spacing: -0.015em; }
@@ -59,7 +62,29 @@ a { color: var(--accent); }
   transition: border-color .15s, background .15s; }
 .stButton > button:hover, .stDownloadButton > button:hover { border-color: var(--ink-2); }
 .stButton > button[kind="primary"], [data-testid="stFormSubmitButton"] > button[kind="primaryFormSubmit"] {
-  background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+  background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 650;
+  box-shadow: 0 0 22px -6px rgba(0,242,254,.45); }
+.stButton > button[kind="primary"]:hover { filter: brightness(1.08); }
+[data-testid="stTextInput"] input, [data-testid="stTextArea"] textarea {
+  background: var(--paper-2) !important; border: 1px solid var(--line-2) !important; color: var(--ink) !important; }
+[data-testid="stTextInput"] input:focus, [data-testid="stTextArea"] textarea:focus {
+  border-color: var(--accent) !important; box-shadow: 0 0 0 1px var(--accent) !important; }
+[data-testid="stExpander"] { border: 1px solid var(--line) !important; border-radius: var(--r2) !important; background: var(--surface); }
+[data-testid="stTabs"] [aria-selected="true"] { color: var(--accent) !important; }
+[data-testid="stTabs"] [data-baseweb="tab-highlight"] { background-color: var(--accent) !important; }
+.discover { margin: 6vh 0 var(--s4); text-align: left; }
+.discover .product { color: var(--accent); font-size: .78rem; font-weight: 750; letter-spacing: .14em; }
+.discover .tagline { color: var(--muted); font-size: .9rem; margin-bottom: var(--s6); }
+.discover h1 { font-size: 2.6rem !important; line-height: 1.1; margin: 0 0 var(--s3); }
+.discover p { color: var(--ink-2); font-size: 1.06rem; }
+.metric-row { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--s3); margin: var(--s3) 0 var(--s4); }
+.status-pill { display: inline-flex; align-items: center; gap: 6px; font-size: .74rem; font-weight: 700; padding: 3px 10px;
+  border-radius: 999px; border: 1px solid var(--line-2); color: var(--ink-2); }
+.status-pill.ok { border-color: var(--accent); color: var(--accent); }
+.claim-tag { font-size: .68rem; font-weight: 700; color: var(--muted); border: 1px solid var(--line-2); border-radius: 5px;
+  padding: 0 6px; margin-left: 4px; white-space: nowrap; }
+.claim-tag.flag { color: var(--critical); border-color: var(--critical); }
+@media (max-width: 760px) { .metric-row { grid-template-columns: repeat(2, minmax(0, 1fr)); } .discover h1 { font-size: 2rem !important; } }
 
 /* Surfaces */
 .hero { padding: var(--s6) 0 var(--s4); margin-bottom: var(--s4); }
