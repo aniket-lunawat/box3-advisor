@@ -40,11 +40,12 @@ class EvidenceItem:
     page: int | None = None
     source: str = ""  # Where it came from, for citing: a URL, file name or library key
 
-    def line(self) -> str:
+    def line(self, excerpt_chars: int = EXCERPT_CHARS) -> str:
         """How the item is shown to Claude."""
         meta = ", ".join(x for x in (self.kind, self.date, f"page {self.page}" if self.page else "") if x)
         where = f"\n  {self.url}" if self.url else ""
-        return f"[{self.id}] {self.title} ({meta}){where}\n  {self.excerpt}"
+        excerpt = self.excerpt if len(self.excerpt) <= excerpt_chars else self.excerpt[:excerpt_chars] + " [...]"
+        return f"[{self.id}] {self.title} ({meta}){where}\n  {excerpt}"
 
 
 def _prefix_for(signal: Signal) -> str:
@@ -99,9 +100,9 @@ class EvidenceRegistry:
     def __len__(self) -> int:
         return len(self.items)
 
-    def to_prompt(self, ids: Iterable[str] | None = None) -> str:
+    def to_prompt(self, ids: Iterable[str] | None = None, excerpt_chars: int = EXCERPT_CHARS) -> str:
         chosen = [self.items[i] for i in ids if i in self.items] if ids is not None else list(self.items.values())
-        return "\n\n".join(item.line() for item in chosen) or "(No evidence gathered yet.)"
+        return "\n\n".join(item.line(excerpt_chars) for item in chosen) or "(No evidence gathered yet.)"
 
     def unknown_citations(self, texts: Iterable[str]) -> list[str]:
         """IDs cited in `texts` that don't exist, in the order first seen."""

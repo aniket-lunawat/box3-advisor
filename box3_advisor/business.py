@@ -8,9 +8,22 @@ every step tailored to that business.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Literal
 
 from pydantic import BaseModel, Field
+
+FactStatus = Literal["confirmed", "estimated"]
+STALE_AFTER_DAYS = 365
+
+# Added from the course article on AI value (Rogers & Sankaranarayanan, HBR 2026).
+# Optional, so profiles saved before they existed still load.
+VALUE_FIELDS = {
+    "value_drivers": "Value drivers",
+    "value_chain_position": "Position in the value chain",
+    "income_statement_lines": "Main income-statement lines",
+    "value_signoff": "Who signs off on value",
+}
 
 SubjectKind = Literal["technology", "existing_product", "aspirational"]
 
@@ -48,6 +61,34 @@ class BusinessProfile(BaseModel):
     management_model: str = Field(min_length=1)
     objectives: str = Field(min_length=1)
     current_problem: str = Field(min_length=1)
+    value_drivers: list[str] = Field(default_factory=list, max_length=5)
+    value_chain_position: str = ""
+    income_statement_lines: str = ""  # Revenue streams and big cost lines, as rough shares
+    value_signoff: str = ""
+    # Which fields the user confirmed and which the agent estimated, and when each
+    # was last set. A field with no entry was typed by the user, so it's confirmed.
+    field_status: dict[str, FactStatus] = Field(default_factory=dict)
+    field_updated: dict[str, str] = Field(default_factory=dict)
+
+    def status(self, field_name: str, now: datetime | None = None) -> str:
+        """confirmed, estimated or stale (set more than a year ago)."""
+        updated = self.field_updated.get(field_name)
+        if updated:
+            age = (now or datetime.now(timezone.utc)) - datetime.fromisoformat(updated)
+            if age.days > STALE_AFTER_DAYS:
+                return "stale"
+        return self.field_status.get(field_name, "confirmed")
+
+    def missing_value_fields(self) -> list[str]:
+        return [label for name, label in VALUE_FIELDS.items() if not getattr(self, name)]
+
+    def with_updates(self, updates: dict, status: FactStatus = "confirmed") -> "BusinessProfile":
+        """A copy with `updates` applied, each field marked with `status` and today's date."""
+        now = datetime.now(timezone.utc).isoformat()
+        data = {**self.model_dump(), **updates}
+        data["field_status"] = {**self.field_status, **{k: status for k in updates}}
+        data["field_updated"] = {**self.field_updated, **{k: now for k in updates}}
+        return BusinessProfile.model_validate(data)
 
 
 def context_block(
@@ -67,5 +108,17 @@ def context_block(
             f"What it does: {business.what_it_does}\n"
             f"Objectives: {business.objectives}\n"
             f"Current problem: {business.current_problem}"
+            + value_block(business)
         )
     return "\n\n".join(parts)
+
+
+def value_block(business: BusinessProfile) -> str:
+    """The value fields, each labelled, for prompts. Empty if none are filled in."""
+    lines = []
+    for name, label in VALUE_FIELDS.items():
+        value = getattr(business, name)
+        if value:
+            shown = "; ".join(value) if isinstance(value, list) else value
+            lines.append(f"{label} ({business.status(name)}): {shown}")
+    return "\n" + "\n".join(lines) if lines else ""

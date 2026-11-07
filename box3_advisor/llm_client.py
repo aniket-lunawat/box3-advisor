@@ -18,7 +18,7 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
-from typing import TypeVar
+from typing import Callable, TypeVar
 
 import anthropic
 from dotenv import load_dotenv
@@ -142,6 +142,8 @@ def call_claude(
     response_model: type[ModelT],
     model: str | None = None,
     max_retries: int = 2,
+    check: Callable[[ModelT], None] | None = None,
+    usage: list | None = None,
 ) -> ModelT:
     """
     Calls Claude and returns its answer validated against `response_model`.
@@ -149,6 +151,10 @@ def call_claude(
     An invalid answer, or one that skips the tool, is retried up to `max_retries`
     times. Each retry starts a fresh request with a note about what went wrong,
     because in live runs Haiku tended to repeat a mistake it could see in its history.
+
+    `check` can reject a valid answer for reasons the schema can't express, such as
+    citing evidence that doesn't exist, by raising ValueError. If `usage` is given,
+    each response's token usage is appended to it.
 
     Raises:
       RuntimeError if ANTHROPIC_API_KEY is not set.
@@ -194,6 +200,8 @@ def call_claude(
             tool_choice = {"type": "auto", "disable_parallel_tool_use": True}
             response = create_message(client, tool_choice=tool_choice, **request)
 
+        if usage is not None:
+            usage.append(response.usage)
         if response.stop_reason == "refusal":
             raise LLMError(f"Claude declined this request (request id {response._request_id}).")
         if response.stop_reason == "max_tokens":
@@ -209,6 +217,8 @@ def call_claude(
         try:
             result = response_model.model_validate(tool_use.input)
             _reject_malformed_content(result)
+            if check:
+                check(result)
             return result
         except ValueError as e:  # pydantic's ValidationError is a ValueError too
             last_problem = str(e)

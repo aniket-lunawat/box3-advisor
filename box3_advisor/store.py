@@ -18,6 +18,7 @@ from pathlib import Path
 from .business import BusinessProfile
 from .finance import FinancialModel
 from .schema import ClassificationResult, Roadmap, SystemReviewResult
+from .value import ValueScore
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS businesses (
@@ -47,6 +48,13 @@ CREATE TABLE IF NOT EXISTS roadmaps (
     created_at TEXT NOT NULL,
     result_json TEXT NOT NULL,
     FOREIGN KEY (system_review_run_id) REFERENCES system_reviews(run_id)
+);
+CREATE TABLE IF NOT EXISTS value_scores (
+    run_id TEXT PRIMARY KEY,
+    classification_run_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    FOREIGN KEY (classification_run_id) REFERENCES classifications(run_id)
 );
 CREATE TABLE IF NOT EXISTS financial_models (
     run_id TEXT PRIMARY KEY,
@@ -184,6 +192,23 @@ def save_financial_model(
     return run_id
 
 
+def save_value_score(result: ValueScore, classification_run_id: str, db_path: Path | None = None) -> str:
+    run_id = uuid.uuid4().hex
+    with closing(_connect(db_path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO value_scores VALUES (?, ?, ?, ?)",
+            (run_id, classification_run_id, _now(), result.model_dump_json()),
+        )
+    return run_id
+
+
+def _latest(conn: sqlite3.Connection, table: str, classification_run_id: str):
+    return conn.execute(
+        f"SELECT * FROM {table} WHERE classification_run_id = ? ORDER BY created_at DESC LIMIT 1",
+        (classification_run_id,),
+    ).fetchone()
+
+
 def list_runs(db_path: Path | None = None, business_id: str | None = None) -> list[dict]:
     """Classifications, newest first, with whether later steps exist."""
     with closing(_connect(db_path)) as conn:
@@ -252,11 +277,8 @@ def get_run(classification_run_id: str, db_path: Path | None = None) -> dict | N
                 "ORDER BY created_at DESC LIMIT 1",
                 (review["run_id"],),
             ).fetchone()
-        financials = conn.execute(
-            "SELECT * FROM financial_models WHERE classification_run_id = ? "
-            "ORDER BY created_at DESC LIMIT 1",
-            (classification_run_id,),
-        ).fetchone()
+        financials = _latest(conn, "financial_models", classification_run_id)
+        value_score = _latest(conn, "value_scores", classification_run_id)
 
     return {
         "run_id": row["run_id"],
@@ -273,4 +295,5 @@ def get_run(classification_run_id: str, db_path: Path | None = None) -> dict | N
         "financial_model": (
             FinancialModel.model_validate_json(financials["result_json"]) if financials else None
         ),
+        "value_score": ValueScore.model_validate_json(value_score["result_json"]) if value_score else None,
     }
