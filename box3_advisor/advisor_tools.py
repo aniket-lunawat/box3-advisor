@@ -303,6 +303,8 @@ def run_research(ctx: ToolContext, args: dict) -> ToolResult:
     known = {(s.source, s.url, s.title) for s in ctx.conversation.signals}
     ctx.conversation.signals.extend(s for s in run.bundle.signals if (s.source, s.url, s.title) not in known)
     new = [i for i in dict.fromkeys(ids) if i not in before]
+    if new:
+        ctx.controller.failures.clear()  # New evidence, so earlier failed steps may work now.
     lines = [f"Research summary (the sub-agent's own, unverified): {run.summary or 'none given'}"]
     lines.append(f"{len(new)} new evidence items, {len(ids)} found in all.")
     for item_id in new[:SHOWN_NEW_EVIDENCE]:

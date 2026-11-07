@@ -230,14 +230,16 @@ class Controller:
     """One per message. The Advisor asks it before and after every tool call."""
 
     def __init__(self, limits: Limits | None = None, privacy: PrivacyGuard | None = None,
-                 state: RunState | None = None):
+                 state: RunState | None = None, failures: dict[str, int] | None = None):
         self.limits = limits or Limits()
         self.budget = Budget(self.limits.token_budget)
         self.privacy = privacy or PrivacyGuard()
         self.state = state or RunState()
         self.tool_calls = 0
         self.turns = 0
-        self.failures: dict[str, int] = {}
+        # Shared with the conversation, so a call that keeps failing is refused across
+        # messages too. Cleared when new evidence arrives, because then a retry can work.
+        self.failures: dict[str, int] = failures if failures is not None else {}
         self.log: list[ActivityEntry] = []
 
     @property

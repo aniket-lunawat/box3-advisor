@@ -94,6 +94,58 @@ relevant excerpt into a text file and pass it with `--supplied path/to/file.txt`
 - No real financial modeling — "cost" stays qualitative (Davenport's
   make-money/save-money framing), not a dollar estimate
 
+## The Advisor: the app as an agent
+
+The first page of the dashboard is the **Advisor**, an agent you talk to. Ask about a
+technology, a product you have, or an idea. It plans its own steps, researches, uses the
+Box 3 knowledge library, runs the analyses, has a checker verify its claims, and answers
+four questions:
+
+1. **Which box?** Govindarajan's Three-Box Solution.
+2. **Is it worth it?** The value equation from the course article (Rogers &
+   Sankaranarayanan, HBR 2026): Technology x Adoption x Strategic Alignment, with every
+   change tied to a value driver and an income-statement line, and the five value traps.
+3. **Is the timing right?** Weak signals and the S-curve, with research-trend counts from
+   OpenAlex.
+4. **What should change, and how?** Specific changes, each with an owner, first step,
+   metric, baseline and sign-off, in Davenport's sequence. A change missing any of these is
+   marked "not ready to start".
+
+It pushes back when the framing is wrong: a Box 3 request that is really Box 1, a value
+trap, or a use case every competitor can buy.
+
+The full design is in [docs/AGENT_ARCHITECTURE.md](docs/AGENT_ARCHITECTURE.md). In short:
+
+- **Agents:** the Advisor (Sonnet 5.5 by default) with 21 tools, a research sub-agent,
+  a deep-dive writer and a checker (Sonnet), and a watcher (Haiku).
+- **Your approval:** nothing about your data changes until you click. Business profiles,
+  facts and watched subjects appear as confirm cards.
+- **Citations:** every claim cites an evidence ID (W web, S SEC, A arXiv, O OpenAlex,
+  L library summary, C course material, U your file, B your business profile). The checker
+  compares each claim with the excerpt it cites, and flags value traps and wrong framing.
+- **Limits:** 30 tool calls, 15 turns and a token budget per message, set by
+  `BOX3_MESSAGE_TOKEN_BUDGET`. Each message shows what it used.
+- **Privacy:** searches can't contain the business's name or phrases copied from its
+  private profile fields.
+- **Knowledge library:** built-in summaries in `knowledge/` (written by the tool, labelled
+  as such) plus course material you add on the About page. Course files stay in
+  `course_material/`, which git ignores.
+- **Watch mode:** ask the Advisor to watch a subject, then press **Check my watchlist**
+  (or run `python main.py --watch`) to see what's new, stronger or gone quiet.
+
+Talk to it in the dashboard, or in the terminal with `python main.py --chat`.
+
+### Checking the agent
+
+```bash
+python scripts/evaluate_agent.py
+```
+
+Eight real cases: both known answers, a Box 2 case, the pushback case, a value trap, a
+copycat use case, a planted false claim for the checker, and a run where every search
+fails. It spends API credit and uses a temporary database. It prints each final answer,
+because whether advice is sensible still needs a person to read it.
+
 ## Level 3 — full automation + dashboard
 
 **Status: built and working against the real Claude API on Haiku 5.5.** Your two course
@@ -144,8 +196,8 @@ roadmap it prints yourself: code can check their structure, not whether the advi
 streamlit run app.py
 ```
 
-The dashboard has Home, Businesses, Analysis, History and About pages. Without a key it
-still opens, with new analyses turned off.
+The dashboard has Advisor, Businesses, Analysis, History and About pages. Without a key it
+still opens, with new analyses turned off. Analysis is the step-by-step way in.
 For the command line, `python main.py "subject" --classify` runs Step 1 and saves it.
 
 ### Research agent
@@ -183,8 +235,10 @@ only the first 60,000 characters are used, with a warning if anything is cut.
 
 ### Choosing a model
 
-The default is `claude-haiku-5-5`, the small, fast tier the spec asks for. To change
-it, set `BOX3_MODEL` in `.env` (for example `claude-sonnet-5-5` or `claude-opus-5-5`).
+The steps default to `claude-haiku-5-5`, the small, fast tier the spec asks for. To change
+them, set `BOX3_MODEL` in `.env` (for example `claude-sonnet-5-5` or `claude-opus-5-5`).
+The Advisor, the deep-dive writer and the checker default to `claude-sonnet-5-5`; change
+them with `BOX3_AGENT_MODEL`.
 
 ### Tests
 
@@ -210,8 +264,18 @@ how the code handles replies, not how good real replies are.
 - `box3_advisor/finance.py` — the financial model
 - `box3_advisor/deck.py` — the PowerPoint deck
 - `box3_advisor/store.py` — SQLite history, in `box3_advisor.db` unless `BOX3_DB_PATH` is set
+- `box3_advisor/advisor.py` — the Advisor's loop, conversation and confirmations
+- `box3_advisor/advisor_tools.py` — the Advisor's 21 tools
+- `box3_advisor/control.py` — permission tiers, limits, spending cap, privacy check, fixed rules
+- `box3_advisor/library.py` and `knowledge/` — the Box 3 knowledge library
+- `box3_advisor/evidence.py` — evidence IDs and citation checks
+- `box3_advisor/value.py` — the value equation and value traps
+- `box3_advisor/deep_dive.py` and `box3_advisor/checker.py` — the deep-dive and its checker
+- `box3_advisor/watch.py` — watch mode
+- `box3_advisor/cards.py` — result cards for the chat and Analysis pages
 - `app.py` — Streamlit dashboard
-- `scripts/verify_live.py` — real-API checks
+- `scripts/verify_live.py` — real-API checks of the step-by-step pipeline
+- `scripts/evaluate_agent.py` — the Advisor's evaluation set
 
 Out of scope: fetching paywalled sources (upload what you have access to instead), and
 multi-user accounts.

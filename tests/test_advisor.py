@@ -228,3 +228,21 @@ class AdvisorTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FailuresAcrossMessages(AdvisorTest):
+    def test_a_failing_call_is_refused_in_later_messages_until_new_evidence(self):
+        conv = advisor.Conversation()
+        call = {"subject": "quantum sensing", "kind": "technology"}
+        for _ in range(2):
+            self.run_turn(conv, "Classify it", reply(tool("classify", call)), reply(text("No evidence yet.")))
+        self.run_turn(conv, "Try again", reply(tool("classify", call)), reply(text("Still stuck.")))
+        self.assertIn("failed twice", self.tool_results(1)[0]["content"])
+        # New research evidence clears the record, so the same call is allowed again.
+        run = SimpleNamespace(bundle=ResearchBundle("q", [Signal("web", "Study", "s", "https://q.test")]),
+                              summary="", stopped_by_limit=False, input_tokens=1, output_tokens=1)
+        with mock.patch.object(advisor_tools.agent, "run_research", return_value=run):
+            self.run_turn(conv, "Research it", reply(tool("research", {"subject": "quantum sensing", "question": "q"})),
+                          reply(text("Found one.")))
+        self.assertEqual(conv.failures, {})
+        self.assertEqual(advisor.Conversation.from_json(conv.to_json()).failures, {})

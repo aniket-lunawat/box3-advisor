@@ -124,6 +124,7 @@ class Conversation:
     kind: str = "technology"
     details: str = ""
     supplied_text: str = ""
+    failures: dict[str, int] = field(default_factory=dict)  # Failed calls, across messages
 
     def to_json(self) -> str:
         data = asdict(self)
@@ -231,7 +232,7 @@ def respond(
     model = model or llm_client.agent_model()
     client = client or anthropic.Anthropic()
     business = store.get_business(conv.business_id, db_path) if conv.business_id else None
-    controller = Controller(limits, PrivacyGuard(business, ""), conv.state)
+    controller = Controller(limits, PrivacyGuard(business, ""), conv.state, conv.failures)
 
     def emit(event: dict) -> None:
         conv.events.append(event)
