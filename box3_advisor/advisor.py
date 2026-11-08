@@ -161,6 +161,41 @@ def _block_to_dict(block) -> dict | None:
     return None
 
 
+INTERRUPTED = "This call was interrupted before it finished (the run was stopped or the page reloaded). Run it again if it's still needed."
+
+
+def repair_history(messages: list[dict]) -> int:
+    """
+    Gives every tool request a result, in place. A run cut off mid-tool (the user
+    clicks during a run, Streamlit reruns the page, the process stops) leaves tool
+    requests without results, and the API then rejects the whole history. Each
+    missing result becomes an error result saying it was interrupted, so the agent
+    can redo the call. Returns how many were added.
+    """
+    added = 0
+    i = 0
+    while i < len(messages):
+        message = messages[i]
+        if message["role"] == "assistant" and isinstance(message["content"], list):
+            wanted = [b["id"] for b in message["content"] if b.get("type") == "tool_use"]
+            if wanted:
+                following = messages[i + 1] if i + 1 < len(messages) else None
+                if following is None or following["role"] != "user":
+                    following = {"role": "user", "content": []}
+                    messages.insert(i + 1, following)
+                if isinstance(following["content"], str):
+                    following["content"] = [{"type": "text", "text": following["content"]}]
+                have = {b.get("tool_use_id") for b in following["content"] if b.get("type") == "tool_result"}
+                missing = [{"type": "tool_result", "tool_use_id": tool_id, "content": INTERRUPTED, "is_error": True}
+                           for tool_id in wanted if tool_id not in have]
+                if missing:
+                    # Tool results must come first in the message that follows the request.
+                    following["content"] = missing + following["content"]
+                    added += len(missing)
+        i += 1
+    return added
+
+
 def _compact(messages: list[dict]) -> list[dict]:
     """Shortens tool results older than the last few user turns. Evidence stays in the registry."""
     user_turns = [i for i, m in enumerate(messages) if m["role"] == "user" and isinstance(m["content"], str)]
@@ -252,7 +287,13 @@ def respond(
     ctx = advisor_tools.ToolContext(conv, controller, emit, db_path)
     emit({"type": "text", "role": "user", "text": user_text})
     note = mode.context_note(conv, controller) if mode else _context_note(conv, business)
-    conv.messages.append({"role": "user", "content": f"{note}\n\n{user_text}"})
+    text_block = f"{note}\n\n{user_text}"
+    if repair_history(conv.messages) and conv.messages and conv.messages[-1]["role"] == "user":
+        # The repaired results and the new message share one user turn.
+        conv.messages[-1]["content"].append({"type": "text", "text": text_block})
+        emit({"type": "notice", "text": "An earlier run was interrupted part-way; the agent was told which steps didn't finish."})
+    else:
+        conv.messages.append({"role": "user", "content": text_block})
     system = [{"type": "text", "text": mode.SYSTEM_PROMPT if mode else SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}}]
     tools = mode.tools_for_api() if mode else tools_for_api()
     handlers = mode.HANDLERS if mode else advisor_tools.HANDLERS

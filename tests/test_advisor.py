@@ -246,3 +246,32 @@ class FailuresAcrossMessages(AdvisorTest):
                           reply(text("Found one.")))
         self.assertEqual(conv.failures, {})
         self.assertEqual(advisor.Conversation.from_json(conv.to_json()).failures, {})
+
+
+class InterruptedRuns(AdvisorTest):
+    """A run cut off mid-tool left tool requests without results, and the API rejected every later message."""
+
+    def dangling(self, n=6):
+        return {"role": "assistant", "content": [{"type": "tool_use", "id": f"toolu_{i}", "name": "research", "input": {}}
+                                                 for i in range(n)]}
+
+    def test_repair_adds_missing_results_first(self):
+        messages = [{"role": "user", "content": "go"}, self.dangling(2),
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"}]}]
+        self.assertEqual(advisor.repair_history(messages), 1)
+        results = messages[2]["content"]
+        self.assertEqual([b["tool_use_id"] for b in results], ["toolu_0", "toolu_1"])
+        self.assertTrue(results[0]["is_error"])
+        self.assertEqual(advisor.repair_history(messages), 0)  # Nothing left to repair
+
+    def test_continue_after_an_interrupted_run_works(self):
+        conv = advisor.Conversation()
+        conv.messages = [{"role": "user", "content": "Investigate Reebok"}, self.dangling(6)]
+        self.run_turn(conv, "Continue the investigation", reply(text("Picking up where I stopped.")))
+        sent = self.api.create.call_args.kwargs["messages"]
+        follow = sent[2]["content"]
+        self.assertEqual([b["type"] for b in follow[:6]], ["tool_result"] * 6)
+        self.assertEqual(follow[6]["type"], "text")
+        self.assertIn("Continue the investigation", follow[6]["text"])
+        self.assertEqual(len(sent), 3)  # user, assistant, then the repaired results with the new message
+        self.assertTrue(any(e["type"] == "notice" and "interrupted" in e["text"] for e in self.events))
