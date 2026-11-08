@@ -169,7 +169,7 @@ def discover_page(can_call_api: bool) -> None:
     action.button("New investigation", on_click=new_investigation, width="stretch")
     error = st.session_state.get("investigation_error")
     if error:
-        st.error(f"The investigation stopped: {error}. Everything gathered so far is saved; you can continue below.")
+        st.error(f"The investigation stopped: {error.rstrip('. ')}. Everything gathered so far is saved; you can continue below.")
     saved = store.get_intelligence_report(conv.task.get("report_run_id") or "")
     insights.workspace(conv, saved)
 
