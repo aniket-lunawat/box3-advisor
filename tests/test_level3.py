@@ -341,3 +341,36 @@ class Store(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EdgeErrors(unittest.TestCase):
+    """A Cloudflare HTML 400 stopped a live investigation once; it passed when replayed minutes later."""
+
+    def html_400(self):
+        request = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
+        page = "<html><head><title>400 Bad Request</title></head><body><center>cloudflare</center></body></html>"
+        return anthropic.BadRequestError(page, response=httpx2.Response(400, request=request), body=None)
+
+    def test_edge_errors_are_retried_then_succeed(self):
+        api = mock.Mock()
+        api.create.side_effect = [self.html_400(), self.html_400(), "response"]
+        with mock.patch.object(llm_client, "EDGE_RETRY_WAITS", (0, 0, 0)):
+            self.assertEqual(llm_client.create_message(SimpleNamespace(messages=api), model="m"), "response")
+        self.assertEqual(api.create.call_count, 3)
+
+    def test_persistent_edge_errors_give_a_readable_message(self):
+        api = mock.Mock()
+        api.create.side_effect = [self.html_400() for _ in range(4)]
+        with mock.patch.object(llm_client, "EDGE_RETRY_WAITS", (0, 0, 0)):
+            with self.assertRaisesRegex(llm_client.LLMError, "network edge rejected") as raised:
+                llm_client.create_message(SimpleNamespace(messages=api), model="m")
+        self.assertNotIn("<html", str(raised.exception))
+        self.assertEqual(api.create.call_count, 4)
+
+    def test_ordinary_400s_are_not_retried(self):
+        request = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
+        api = mock.Mock()
+        api.create.side_effect = [anthropic.BadRequestError("messages: too long", response=httpx2.Response(400, request=request), body=None)]
+        with self.assertRaisesRegex(llm_client.LLMError, "too long"):
+            llm_client.create_message(SimpleNamespace(messages=api), model="m")
+        self.assertEqual(api.create.call_count, 1)

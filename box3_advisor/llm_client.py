@@ -70,8 +70,31 @@ def agent_model() -> str:
     return os.environ.get("BOX3_AGENT_MODEL", "").strip() or DEFAULT_AGENT_MODEL
 
 
+EDGE_RETRY_WAITS = (2, 5, 12)  # Seconds between retries of a transient network-edge error
+
+
+def _is_edge_error(error: anthropic.APIStatusError) -> bool:
+    """An HTML error page from the network edge (Cloudflare), not a JSON error from the API itself."""
+    text = str(getattr(error, "message", "") or error).lower()
+    return "<html" in text and ("cloudflare" in text or "bad request" in text or "gateway" in text)
+
+
 def create_message(client: anthropic.Anthropic, **kwargs):
     """Make the request, turning SDK errors into messages a user can act on."""
+    import time
+
+    for wait in (*EDGE_RETRY_WAITS, None):
+        try:
+            return _create_once(client, **kwargs)
+        except LLMError as e:
+            cause = e.__cause__
+            if wait is None or not isinstance(cause, anthropic.APIStatusError) or not _is_edge_error(cause):
+                raise
+            time.sleep(wait)
+    raise AssertionError("unreachable")
+
+
+def _create_once(client: anthropic.Anthropic, **kwargs):
     try:
         return client.messages.create(**kwargs)
     except anthropic.AuthenticationError as e:
@@ -83,6 +106,11 @@ def create_message(client: anthropic.Anthropic, **kwargs):
     except anthropic.APIStatusError as e:
         if "credit balance" in str(e.message).lower():
             raise LLMError("Your Anthropic credit balance is too low. Add credit at console.anthropic.com.") from e
+        if _is_edge_error(e):
+            raise LLMError(
+                f"Anthropic's network edge rejected the request ({e.status_code}) several times in a row. This is "
+                "usually temporary: wait a minute and continue."
+            ) from e
         raise LLMError(f"The Anthropic API returned an error ({e.status_code}): {e.message}") from e
     except anthropic.APIConnectionError as e:
         raise LLMError(f"Couldn't reach the Anthropic API: {e}") from e
