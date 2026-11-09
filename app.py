@@ -132,12 +132,14 @@ def sidebar() -> None:
 def new_investigation() -> None:
     st.session_state.pop("investigation", None)
     st.session_state.pop("investigation_error", None)
+    st.query_params.pop("investigation", None)
 
 
 def discover_page(can_call_api: bool) -> None:
     # A saved investigation can be opened by link: ?investigation=<conversation id>
     linked = st.query_params.get("investigation")
-    if linked and getattr(st.session_state.get("investigation"), "conversation_id", None) != linked:
+    if linked and st.session_state.get("linked_investigation") != linked:
+        st.session_state["linked_investigation"] = linked  # Opened once per link, so other choices still work
         found = store.get_conversation(linked)
         if found and found.mode == "investigation":
             st.session_state["investigation"] = found
@@ -238,7 +240,7 @@ def advisor_sidebar() -> None:
         st.markdown("**Watchlist**")
         for w in watches:
             checked = f" · checked {w['last_checked'][:10]}" if w["last_checked"] else " · not checked yet"
-            st.caption(f"{w['subject']}{checked}")
+            st.caption(ui.md(f"{w['subject']}{checked}"))
         st.button("Check my watchlist", on_click=queue_message,
                   args=("Check my watchlist and tell me what's new.",), width="stretch")
     recent = store.list_conversations(limit=6)

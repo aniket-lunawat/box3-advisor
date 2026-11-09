@@ -85,6 +85,7 @@ def _open_report_conversation(conversation_id: str | None) -> None:
     conv = store.get_conversation(conversation_id) if conversation_id else None
     if conv:
         st.session_state["investigation"] = conv
+        st.query_params.pop("investigation", None)
 
 
 # --- Investigate (live) ----------------------------------------------------------------
@@ -176,7 +177,7 @@ def workspace(conv, saved: dict | None) -> None:
         st.caption("This name could also mean: " + "; ".join(entity["alternatives"]) + ". Investigate one of those "
                    "from Discover if this isn't the one you meant.")
 
-    opps = [o for o in task.get("opportunities", []) if not o.get("decision_reason", "").startswith("Superseded")]
+    opps = [o for o in task.get("opportunities", []) if not investigation.is_superseded(o)]
     check = saved["check"] if saved else None
     metrics = [
         ("Findings", str(len(task.get("findings", []))), "Each with a claim type"),

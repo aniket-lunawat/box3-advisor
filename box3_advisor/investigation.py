@@ -193,12 +193,18 @@ def context_note(conv, controller: Controller) -> str:
     return "\n".join(lines)
 
 
+def is_superseded(opportunity: dict) -> bool:
+    """Replaced by a later version. Older saved investigations only have the reason text."""
+    return bool(opportunity.get("superseded_by")) or opportunity.get("decision_reason", "").startswith("Superseded")
+
+
 def _task(ctx: ToolContext) -> dict:
     return ctx.conversation.task
 
 
 def _bad_citations(ctx: ToolContext, ids: list[str]) -> list[str]:
-    return ctx.conversation.evidence.unknown_citations([" ".join(ids)])
+    """Every entry must be an existing evidence ID: "N/A" or "see above" isn't a citation."""
+    return ctx.conversation.evidence.invalid_citations(ids)
 
 
 # --- Tool handlers -----------------------------------------------------------------------
@@ -280,7 +286,7 @@ def check_existing_adoption(ctx: ToolContext, args: dict) -> ToolResult:
     if not technology:
         return ToolResult("Name the technology to check.", ok=False)
     if not entity:
-        return ToolResult("Identify the entity first.", ok=False)
+        return ToolResult("Identify the entity first.", ok=False, strike=False)
     question = (
         f"Does {entity['canonical_name']} already use, build, pilot or invest in {technology}? Look for its own "
         "announcements, annual reports or filings, partnerships, case studies, job postings and credible press. "
@@ -313,14 +319,25 @@ def _key_words(text: str) -> set[str]:
 
 
 def _was_checked(task: dict, technology: str) -> bool:
-    """A technology counts as checked if a check covered it: the same words, or two shared key words."""
-    tech = technology.lower()
+    """
+    A technology counts as checked if a check covered it. Words are compared, never letters
+    ("ai" must not match inside "maintenance"): the same key words, or at least two shared key
+    words making up at least half of the shorter description. One shared word isn't enough:
+    "predictive maintenance" doesn't cover "predictive pricing".
+    """
     words = _key_words(technology)
+    plain = " ".join(re.findall(r"[a-z0-9]+", technology.lower()))
     for checked in task.get("adoption_checked", []):
-        if checked.lower() in tech or tech in checked.lower():
+        checked_words = _key_words(checked)
+        if not words or not checked_words:
+            # Nothing distinctive to compare (e.g. just "AI"): only the same words count.
+            if plain == " ".join(re.findall(r"[a-z0-9]+", checked.lower())):
+                return True
+            continue
+        if words == checked_words:
             return True
-        shared = words & _key_words(checked)
-        if len(shared) >= 2 or (shared and len(words) <= 2):
+        shared = words & checked_words
+        if len(shared) >= 2 and len(shared) / min(len(words), len(checked_words)) >= 0.5:
             return True
     return False
 
@@ -358,8 +375,9 @@ def record_opportunities(ctx: ToolContext, args: dict) -> ToolResult:
         }
         replaces = str(raw.get("replaces", "")).strip()
         for old in task["opportunities"]:
-            if replaces and old["id"] == replaces and old["decision"] == "undecided":
+            if replaces and old["id"] == replaces and not old.get("superseded_by"):
                 old["decision"], old["decision_reason"] = "reject", f"Superseded by {opp['id']}."
+                old["superseded_by"] = opp["id"]
         task["opportunities"].append(opp)
         added.append(opp)
     if added:
@@ -378,6 +396,9 @@ def decide_opportunities(ctx: ToolContext, args: dict) -> ToolResult:
         if opp is None or decision not in ("prioritize", "deprioritize", "reject"):
             problems.append(f"Skipped {raw.get('id')}: unknown id or decision.")
             continue
+        if opp.get("superseded_by"):
+            problems.append(f"Skipped {opp['id']}: it was replaced by {opp['superseded_by']}. Decide that one instead.")
+            continue
         if decision == "prioritize" and opp["existing_adoption"] == "not_checked":
             problems.append(f"{opp['id']} can't be prioritized until check_existing_adoption has been run for {opp['technology']}.")
             continue
@@ -393,16 +414,17 @@ def decide_opportunities(ctx: ToolContext, args: dict) -> ToolResult:
 
 def write_intelligence_report(ctx: ToolContext, args: dict) -> ToolResult:
     task = _task(ctx)
+    # These are "not yet" refusals, not failures of the call, so they don't count as strikes.
     if not task.get("entity"):
-        return ToolResult("Identify the entity first.", ok=False)
+        return ToolResult("Identify the entity first.", ok=False, strike=False)
     if len(task["findings"]) < 3:
-        return ToolResult("Record at least three findings from your research first.", ok=False)
+        return ToolResult("Record at least three findings from your research first.", ok=False, strike=False)
     undecided = [o["id"] for o in task["opportunities"] if o["decision"] == "undecided"]
     if undecided:
-        return ToolResult(f"Decide every opportunity first (prioritize, deprioritize or reject): {', '.join(undecided)}.", ok=False)
+        return ToolResult(f"Decide every opportunity first (prioritize, deprioritize or reject): {', '.join(undecided)}.",
+                          ok=False, strike=False)
     if task["report_writes"] >= MAX_REPORT_WRITES:
         return ToolResult(f"The report has already been written {MAX_REPORT_WRITES} times. Summarize for the user now.", ok=False)
-    task["report_writes"] += 1
     model = ctx.conversation.financial_model
     financial = FinancialModel.model_validate(model) if model else None
     usage: list = []
@@ -415,6 +437,7 @@ def write_intelligence_report(ctx: ToolContext, args: dict) -> ToolResult:
                                                            on_progress=progress)
     finally:
         ctx.track(usage)
+    task["report_writes"] += 1  # Counted only once a report exists: a failed attempt doesn't use one up
     run_id = store.save_intelligence_report(checked, ctx.conversation.evidence, task, ctx.conversation.conversation_id,
                                             ctx.db_path)
     task["report_run_id"] = run_id
@@ -439,7 +462,7 @@ def write_intelligence_report(ctx: ToolContext, args: dict) -> ToolResult:
 def get_report_section(ctx: ToolContext, args: dict) -> ToolResult:
     saved = store.get_intelligence_report(_task(ctx).get("report_run_id") or "", ctx.db_path)
     if not saved:
-        return ToolResult("No report has been written in this investigation yet.", ok=False)
+        return ToolResult("No report has been written in this investigation yet.", ok=False, strike=False)
     report = saved["report"]
     section = args.get("section", "recommendation")
     rank = args.get("rank")

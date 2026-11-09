@@ -214,12 +214,22 @@ class ReportChecks(unittest.TestCase):
         self.assertIn("overview", ids)
         self.assertIn("Merck makes Keytruda.", prompt)
 
-    def test_problems_map_to_parts(self):
-        grouped = ir.problems_by_part(["overview: not supported.", "Recommendation 1 has no implementation blueprint.",
-                                       "Something odd."])
-        self.assertIn("overview: not supported.", grouped["brief"])
-        self.assertIn("Recommendation 1 has no implementation blueprint.", grouped["blueprints"])
-        self.assertEqual(set(grouped), {"brief", "technology", "recommendations", "blueprints", "closing"})
+    def test_problems_route_by_structured_fields_not_prose(self):
+        check = ir.ReportCheckResult(
+            code_issues=["[blueprints] Recommendation 1 has no implementation blueprint.",
+                         "[all] Cites evidence that doesn't exist: W9."],
+            verdicts=[ir.ClaimVerdict(claim_id="overview", verdict="not_supported", note="No.")],
+            issues=[ir.ReportIssue(kind="benchmark_misuse", severity="blocking", target="recommendation_1_rationale",
+                                   problem="The financial figures aren't labelled.", fix="Label them.")],
+        )
+        grouped = ir.route_problems(check)
+        self.assertTrue(any("overview" in p for p in grouped["brief"]))
+        self.assertTrue(any("no implementation blueprint" in p for p in grouped["blueprints"]))
+        # "financial" in the prose doesn't send it to the brief: its target says recommendations.
+        self.assertTrue(any("financial figures" in p for p in grouped["recommendations"]))
+        self.assertFalse(any("financial figures" in p for p in grouped["brief"]))
+        # A problem that can't be placed goes to every part.
+        self.assertEqual(set(grouped), set(ir.ALL_PARTS))
 
     def test_markdown_labels_claim_types_and_lists_sources(self):
         md = ir.to_markdown(ir.IntelligenceReport(**report_data()), registry())
@@ -305,3 +315,99 @@ class GateFixes(unittest.TestCase):
         check = ir.ReportCheckResult(verdicts=[ir.ClaimVerdict(claim_id="overview", verdict="not_supported", note="No.")])
         md = ir.to_markdown(report, registry(), check)
         self.assertIn("FLAGGED: not supported by its sources", md)
+
+
+class ReviewFixes(unittest.TestCase):
+    """From the code and security reviews."""
+
+    def setUp(self):
+        self.conv = investigation.start("Merck")
+        self.conv.evidence.add_signals(SIGNALS)
+        self.ctx = advisor_tools.ToolContext(self.conv, investigation.Controller(failures=self.conv.failures), lambda e: None)
+
+    def test_not_ready_refusals_dont_lock_the_report_out(self):
+        for _ in range(3):
+            result = advisor_tools.execute(self.ctx, "write_intelligence_report", {}, "", investigation.HANDLERS)
+            self.assertIn("Identify the entity first", result.text)
+        self.assertEqual(self.conv.failures, {})
+        self.assertEqual(self.conv.task["report_writes"], 0)
+
+    def test_limit_refusals_arent_strikes(self):
+        controller = investigation.Controller(investigation.Limits(max_tool_calls=0), failures=self.conv.failures)
+        ctx = advisor_tools.ToolContext(self.conv, controller, lambda e: None)
+        advisor_tools.execute(ctx, "search_library", {"query": "x"}, "", investigation.HANDLERS)
+        self.assertEqual(self.conv.failures, {})
+
+    def test_adoption_matching_negatives(self):
+        for checked, tech in (("AI", "Predictive maintenance"), ("predictive maintenance", "predictive pricing"),
+                              ("generative AI", "generative design"), ("computer vision quality inspection", "quality")):
+            with self.subTest(tech):
+                self.assertFalse(investigation._was_checked({"adoption_checked": [checked]}, tech))
+        self.assertTrue(investigation._was_checked({"adoption_checked": ["AI for clinical trial operations"]},
+                                                   "AI for trial operations: site selection, patient matching"))
+
+    def test_non_id_citations_are_rejected(self):
+        result = investigation.record_findings(self.ctx, {"findings": [
+            {"category": "business", "statement": "Big.", "claim_type": "verified_fact", "citations": ["N/A"]},
+            {"category": "business", "statement": "Also big.", "claim_type": "verified_fact", "citations": ["see above"]},
+            {"category": "business", "statement": "Keytruda.", "claim_type": "verified_fact", "citations": ["W1"]},
+        ]})
+        self.assertIn("Recorded 1 findings", result.text)
+        self.assertIn("N/A", result.text)
+        data = report_data()
+        data["brief"]["overview"] = claim(cites=("N/A",))
+        issues = " | ".join(ir.code_checks(ir.IntelligenceReport(**data), registry(), TASK))
+        self.assertIn("aren't evidence IDs: N/A", issues)
+
+    def test_rewritten_recommendations_refresh_everything_in_order(self):
+        report = ir.IntelligenceReport(**report_data())
+        written = []
+
+        def fake_write(name, context, done, registry_, issues=None, extra="", model=None, usage=None):
+            written.append(name)
+            if name == "blueprint":
+                self.assertNotIn("previous_version", done)  # Old blueprints may describe other ideas now
+                return ir.BlueprintPart(blueprint=ir.Blueprint(**report_data()["blueprints"][0]))
+            schema = {"brief": ir.BriefPart, "technology": ir.TechnologyPart, "recommendations": ir.RecommendationsPart,
+                      "closing": ir.ClosingPart}[name]
+            return schema.model_validate(report.model_dump()[name])
+
+        with mock.patch.object(ir, "write_part", side_effect=fake_write), mock.patch.object(ir, "build_context", return_value="ctx"):
+            ir.write_report(TASK, registry(), previous=report, issues_by_part={"recommendations": ["x"]})
+        self.assertEqual(written, ["recommendations", "brief", "technology", "blueprint", "closing"])
+
+
+class SmallReviewFixes(unittest.TestCase):
+    def test_replacing_a_prioritized_opportunity_supersedes_it(self):
+        conv = investigation.start("Merck")
+        conv.evidence.add_signals(SIGNALS)
+        conv.task["adoption_checked"] = ["machine learning"]
+        ctx = advisor_tools.ToolContext(conv, investigation.Controller(), lambda e: None)
+        base = {"title": "AI trials", "box": 1, "business_problem": "Slow", "technology": "machine learning",
+                "problem_importance": 4, "capability": 4, "feasibility": 4, "existing_adoption": "in_use", "impact": "high",
+                "effort": "low", "time_to_value": "1 year", "risks": "r", "citations": ["W1"]}
+        investigation.record_opportunities(ctx, {"opportunities": [base]})
+        investigation.decide_opportunities(ctx, {"decisions": [{"id": "OPP1", "decision": "prioritize", "reason": "Big"}]})
+        investigation.record_opportunities(ctx, {"opportunities": [{**base, "replaces": "OPP1"}]})
+        old = conv.task["opportunities"][0]
+        self.assertEqual((old["decision"], old["superseded_by"]), ("reject", "OPP2"))
+        result = investigation.decide_opportunities(ctx, {"decisions": [{"id": "OPP1", "decision": "prioritize", "reason": "x"}]})
+        self.assertIn("replaced by OPP2", result.text)
+        self.assertTrue(investigation.is_superseded(old))
+
+
+class TruncatedReplies(unittest.TestCase):
+    def test_tool_calls_in_a_cut_off_reply_arent_run(self):
+        conv = investigation.start("Merck")
+        cut = SimpleNamespace(content=[tool("search_library", {"query": "x"})], stop_reason="max_tokens", usage=USAGE)
+        done = reply(text("Retrying with less."))
+        api = mock.Mock()
+        api.create.side_effect = [cut, done]
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "k"}), \
+             mock.patch.object(advisor_tools.library, "load_library") as library:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+                advisor.respond(conv, "go", None, Path(folder) / "t.db", None, "m", SimpleNamespace(messages=api))
+        library.assert_not_called()
+        result = api.create.call_args.kwargs["messages"][-1]["content"][0]
+        self.assertTrue(result["is_error"])
+        self.assertIn("cut off", result["content"])

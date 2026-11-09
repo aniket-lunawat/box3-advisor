@@ -45,6 +45,9 @@ class ToolResult:
     text: str
     ok: bool = True
     ends_turn: bool = False
+    # Whether a failure counts toward "this exact call failed twice". A refusal because
+    # something else must happen first isn't the call failing: retrying later is right.
+    strike: bool = True
 
 
 @dataclass
@@ -616,6 +619,11 @@ def check_watchlist(ctx: ToolContext, args: dict) -> ToolResult:
 
     try:
         for w in watches[:5]:
+            ctx.track(usage)
+            usage = []
+            if ctx.controller.budget.exceeded:
+                lines.append("Stopped checking: this message reached its spending cap.")
+                break
             report = watch.check_watch(w, ctx.business, ctx.db_path, usage, on_step)
             ctx.emit({"type": "card", "card": "watch", "report": report.model_dump()})
             lines.append(f"{report.subject}: {report.headline} ({len(report.new_signals)} new signals"
@@ -656,7 +664,8 @@ def execute(ctx: ToolContext, name: str, args: dict, why: str = "", handlers: di
     handlers = handlers if handlers is not None else HANDLERS
     refusal = ctx.controller.before(name, args)
     if refusal:
-        ctx.controller.record(name, args, f"Refused: {refusal}", ok=False, why=why)
+        # Refused before it ran (limits, fixed rules, repeat failures), so it isn't a strike.
+        ctx.controller.record(name, args, f"Refused: {refusal}", ok=False, why=why, strike=False)
         ctx.emit({"type": "step", "tool": name, "target": "", "outcome": f"Refused: {refusal}", "ok": False, "why": why})
         return ToolResult(refusal, ok=False)
     try:
@@ -667,7 +676,8 @@ def execute(ctx: ToolContext, name: str, args: dict, why: str = "", handlers: di
         result = ToolResult(f"That failed: {e}", ok=False)
     except Exception as e:  # noqa: BLE001 - a broken tool shouldn't end the conversation
         result = ToolResult(f"That failed unexpectedly: {type(e).__name__}: {e}", ok=False)
-    entry = ctx.controller.record(name, args, result.text.splitlines()[0] if result.text else "", ok=result.ok, why=why)
+    entry = ctx.controller.record(name, args, result.text.splitlines()[0] if result.text else "", ok=result.ok, why=why,
+                                  strike=result.strike)
     if name not in ("update_plan", "ask_user"):
         ctx.emit({"type": "step", "tool": name, "target": entry.target, "outcome": _short(entry.outcome, 160),
                   "ok": result.ok, "why": entry.why})

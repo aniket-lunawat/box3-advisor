@@ -140,6 +140,11 @@ class Budget:
         }
 
 
+_LEGAL_SUFFIXES = {"inc", "incorporated", "corp", "corporation", "co", "company", "llc", "ltd", "limited", "plc",
+                   "gmbh", "ag", "sa", "kgaa", "lp", "llp", "pvt", "group", "holdings", "the",
+                   "associates", "partners", "international", "industries", "enterprises"}
+
+
 def _words(text: str) -> list[str]:
     return re.findall(r"[a-z0-9]+", text.lower())
 
@@ -174,6 +179,20 @@ class PrivacyGuard:
         subject_words = " ".join(_words(subject))
         name = (getattr(business, "name", "") or "").strip().lower()
         self.name = name if len(name) >= 3 and name not in subject.lower() else ""
+        # Spellings to catch: words in order ("acme corp"), squashed ("acmecorp"), and the name
+        # without a legal suffix ("acme" for "Acme Corp, Inc.").
+        words = _words(self.name)
+        self.name_forms = set()
+        # The full name, then with trailing legal suffixes dropped one at a time:
+        # "acme corp inc", "acme corp", "acme", each also written as one word.
+        trimmed = list(words)
+        while trimmed:
+            if len("".join(trimmed)) >= 4 or trimmed == words:
+                self.name_forms |= {" ".join(trimmed), "".join(trimmed)}
+            if trimmed[-1] not in _LEGAL_SUFFIXES:
+                break
+            trimmed = trimmed[:-1]
+        self.name_forms = {f for f in self.name_forms if len(f) >= 3} if self.name else set()
         private: set[str] = set()
         for name_ in PRIVATE_FIELDS:
             private |= _phrases(_field_text(getattr(business, name_, "")))
@@ -183,7 +202,14 @@ class PrivacyGuard:
 
     def check(self, query: str) -> str | None:
         """Returns why the search is blocked, or None if it's fine."""
-        if self.name and self.name in query.lower():
+        tokens = _words(query)
+        spaced = f" {' '.join(tokens)} "
+        # Whole words and runs of 2 to 3 adjacent words written together ("acme corp" as "acmecorp"),
+        # never letters inside a word: "acmes" isn't "acme".
+        joined = set(tokens) | {"".join(tokens[i:i + n]) for n in (2, 3) for i in range(len(tokens) - n + 1)}
+        if self.name and (self.name in query.lower() or any(
+            f" {form} " in spaced or (" " not in form and form in joined) for form in self.name_forms
+        )):
             return (
                 "That search includes the business's name, which must stay private. "
                 "Search for the subject or industry instead."
@@ -297,8 +323,9 @@ class Controller:
     def privacy_check(self, query: str) -> str | None:
         return self.privacy.check(query)
 
-    def record(self, tool: str, tool_input: dict, outcome: str, ok: bool = True, why: str = "") -> ActivityEntry:
-        if not ok:
+    def record(self, tool: str, tool_input: dict, outcome: str, ok: bool = True, why: str = "",
+               strike: bool = True) -> ActivityEntry:
+        if not ok and strike:
             key = call_key(tool, tool_input)
             self.failures[key] = self.failures.get(key, 0) + 1
         target = str(

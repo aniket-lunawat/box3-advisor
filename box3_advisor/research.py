@@ -38,10 +38,24 @@ _EDGE_STOPWORDS = {
 }
 
 
-def user_agent() -> str:
-    """SEC asks automated clients to identify themselves with contact details."""
+CONTACT_HOSTS = ("sec.gov", "export.arxiv.org", "arxiv.org", "openalex.org")
+
+
+def user_agent(url: str = "") -> str:
+    """
+    SEC asks automated clients to identify themselves with contact details. Those are sent
+    only to SEC and the research services, never to arbitrary pages the agent reads.
+    """
     contact = os.environ.get("BOX3_CONTACT_EMAIL", "").strip()
-    return f"Box3Advisor/0.1 ({contact})" if contact else "Box3Advisor/0.1"
+    host = (urlparse(url).hostname or "") if url else ""
+    allowed = not url or any(host == h or host.endswith("." + h) for h in CONTACT_HOSTS)
+    return f"Box3Advisor/0.1 ({contact})" if contact and allowed else "Box3Advisor/0.1"
+
+
+def safe_url(url: str) -> str:
+    """Only http and https links are kept: anything else (javascript:, data:, file:) becomes empty."""
+    url = (url or "").strip()
+    return url if urlparse(url).scheme.lower() in ("http", "https") else ""
 
 
 @dataclass
@@ -136,7 +150,7 @@ def search_web(query: str, max_results: int = 8) -> list[Signal]:
                     source="web",
                     title=r.get("title", ""),
                     snippet=r.get("body", ""),
-                    url=r.get("href", ""),
+                    url=safe_url(r.get("href", "")),
                 )
             )
     return out
@@ -300,29 +314,60 @@ def html_to_text(html: str) -> str:
     return "\n".join(extractor.parts)
 
 
+READ_DEADLINE_SECONDS = 30
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+
+
+def _is_public(address: str) -> bool:
+    """Public internet addresses only. IPv4 wrapped in IPv6 (mapped or NAT64) is unwrapped first."""
+    ip = ipaddress.ip_address(address.split("%")[0])
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        elif ip in _NAT64:
+            ip = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+    return ip.is_global
+
+
 def _require_public_url(url: str) -> None:
     """Pages can steer an agent, so never let it reach this machine or its network."""
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise ValueError("Only http and https web addresses can be opened.")
     for info in socket.getaddrinfo(parsed.hostname, parsed.port or 443):
-        address = ipaddress.ip_address(info[4][0])
-        if not address.is_global:
+        if not _is_public(info[4][0]):
             raise ValueError("That address points to a private or local network.")
+
+
+def _require_public_peer(resp) -> None:
+    """
+    Checks the address actually connected to. The name is looked up again when connecting,
+    so a DNS record that changes in between (DNS rebinding) could otherwise reach a local address.
+    """
+    conn = getattr(resp.raw, "_connection", None) or getattr(resp.raw, "connection", None)
+    sock = getattr(conn, "sock", None)
+    if sock is None:
+        raise ValueError("Couldn't confirm which address the page came from, so it wasn't read.")
+    if not _is_public(sock.getpeername()[0]):
+        raise ValueError("That address points to a private or local network.")
 
 
 def read_page(url: str, max_bytes: int = 3_000_000, max_redirects: int = 3) -> str:
     """Fetches a public web page or filing and returns its readable text."""
+    session = requests.Session()
+    session.trust_env = False  # A proxy from the environment would make the address checks meaningless
+    deadline = time.monotonic() + READ_DEADLINE_SECONDS
     for _ in range(max_redirects + 1):
         _require_public_url(url)
-        resp = requests.get(
+        resp = session.get(
             url,
-            headers={"User-Agent": user_agent()},
+            headers={"User-Agent": user_agent(url)},
             timeout=20,
             stream=True,
             allow_redirects=False,  # each hop gets checked by the line above
         )
         with resp:
+            _require_public_peer(resp)
             if resp.is_redirect:
                 url = urljoin(url, resp.headers.get("Location", ""))
                 continue
@@ -340,6 +385,8 @@ def read_page(url: str, max_bytes: int = 3_000_000, max_redirects: int = 3) -> s
                 body += chunk
                 if len(body) >= max_bytes:
                     break
+                if time.monotonic() > deadline:  # A server trickling bytes can't hold the agent for long
+                    raise ValueError(f"The page took longer than {READ_DEADLINE_SECONDS} seconds to load.")
             text = body.decode(resp.encoding or "utf-8", errors="replace")
         return text.strip() if "text/plain" in content_type else html_to_text(text)
     raise ValueError("That page redirected too many times.")

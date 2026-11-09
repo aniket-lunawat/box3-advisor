@@ -310,6 +310,10 @@ def _check_part(part: BaseModel, registry: EvidenceRegistry) -> None:
 
     walk(part)
     for c in claims:
+        invalid = registry.invalid_citations(c.citations)
+        if invalid:
+            raise ValueError(f"These citations aren't evidence IDs from the list: {', '.join(invalid)}. "
+                             f"Cite only listed IDs like W3 (claim: {c.text[:60]!r}).")
         if c.claim_type in CHECKED_TYPES and not c.citations:
             raise ValueError(f"A {c.claim_type} claim has no citation: {c.text[:80]!r}. Cite evidence or change its type.")
 
@@ -339,9 +343,13 @@ def write_report(task: dict, registry: EvidenceRegistry, financial_model: Financ
     context = build_context(task, registry, financial_model)
     parts: dict = previous.model_dump() if previous else {}
     todo = list(issues_by_part) if previous and issues_by_part else ["brief", "technology", "recommendations", "blueprints", "closing"]
-    if "recommendations" in todo:  # Blueprints and the roadmap depend on the recommendations.
-        todo += [p for p in ("blueprints", "closing") if p not in todo]
-    for name in ("brief", "technology", "recommendations"):
+    recommendations_rewritten = bool(previous) and "recommendations" in todo
+    if recommendations_rewritten:
+        # The brief's priorities, the opportunity map, the blueprints and the roadmap all follow the
+        # recommendations, so they're refreshed too, after the new recommendations are written.
+        todo += [p for p in ALL_PARTS if p not in todo]
+    order = ("recommendations", "brief", "technology") if recommendations_rewritten else ("brief", "technology", "recommendations")
+    for name in order:
         if name in todo:
             say(f"Writing {name}")
             done = {k: v for k, v in parts.items() if k in ("brief", "technology", "recommendations") and k != name}
@@ -357,7 +365,9 @@ def write_report(task: dict, registry: EvidenceRegistry, financial_model: Financ
                 "risk, infrastructure, data, integration, skills, build/buy/partner, pilot design, testing, "
                 "deployment and scaling. Specific where evidence allows; proposals and assumptions labelled."
             )
-            previous_blueprint = next((b for b in parts.get("blueprints", []) if b["recommendation_rank"] == rec["rank"]), None)
+            # After new recommendations, rank 2 may be a different idea, so an old blueprint would mislead.
+            previous_blueprint = None if recommendations_rewritten else next(
+                (b for b in parts.get("blueprints", []) if b["recommendation_rank"] == rec["rank"]), None)
             done = {"recommendations": parts["recommendations"], **({"previous_version": previous_blueprint} if previous_blueprint else {})}
             part = write_part("blueprint", context, done, registry, (issues_by_part or {}).get("blueprints"), extra, model, usage)
             part.blueprint.recommendation_rank = rec["rank"]
@@ -461,25 +471,28 @@ def code_checks(report: IntelligenceReport, registry: EvidenceRegistry, task: di
     issues = []
     unknown = registry.unknown_citations(report.all_citations())
     if unknown:
-        issues.append(f"Cites evidence that doesn't exist: {', '.join(unknown)}.")
+        issues.append(f"[all] Cites evidence that doesn't exist: {', '.join(unknown)}.")
     for claim_id, c in report.claims():
         if c.claim_type in CHECKED_TYPES and not c.citations:
-            issues.append(f"{claim_id} is a {c.claim_type} with no citation.")
+            issues.append(f"[{part_of_claim(claim_id)}] {claim_id} is a {c.claim_type} with no citation.")
+        invalid = registry.invalid_citations(c.citations)
+        if invalid:
+            issues.append(f"[{part_of_claim(claim_id)}] {claim_id} cites things that aren't evidence IDs: {', '.join(invalid)}.")
     opportunities = {o["id"]: o for o in task.get("opportunities", [])}
     for r in report.recommendations.recommendations:
         o = opportunities.get(r.opportunity_id)
         if o is None:
-            issues.append(f"Recommendation {r.rank} names {r.opportunity_id}, which isn't one of the investigation's opportunities.")
+            issues.append(f"[recommendations] Recommendation {r.rank} names {r.opportunity_id}, which isn't one of the investigation's opportunities.")
         elif o.get("decision") != "prioritize":
-            issues.append(f"Recommendation {r.rank} ({r.opportunity_id}) wasn't prioritized by the investigation.")
+            issues.append(f"[recommendations] Recommendation {r.rank} ({r.opportunity_id}) wasn't prioritized by the investigation.")
         elif o.get("existing_adoption") == "not_checked":
-            issues.append(f"Recommendation {r.rank} recommends {o['technology']} without checking whether it's already in use.")
+            issues.append(f"[recommendations] Recommendation {r.rank} recommends {o['technology']} without checking whether it's already in use.")
     ranks = {b.recommendation_rank for b in report.blueprints}
     for r in report.recommendations.recommendations[:MAX_BLUEPRINTS]:
         if r.rank not in ranks:
-            issues.append(f"Recommendation {r.rank} has no implementation blueprint.")
+            issues.append(f"[blueprints] Recommendation {r.rank} has no implementation blueprint.")
     if not report.recommendations.recommendations and not report.recommendations.no_major_investment:
-        issues.append("There are no recommendations, but no_major_investment isn't set with a reason.")
+        issues.append("[recommendations] There are no recommendations, but no_major_investment isn't set with a reason.")
     if report.financial_model:
         model = FinancialModel.model_validate(report.financial_model)
         known = [s.npv for s in model.scenarios] + [model.risk_adjusted_npv]
@@ -490,7 +503,7 @@ def code_checks(report: IntelligenceReport, registry: EvidenceRegistry, task: di
             except ValueError:
                 continue
             if not any(abs(number - k) <= max(1.0, 0.02 * abs(k)) for k in known):
-                issues.append(f"Mentions an NPV of {number:,.0f}, which isn't in the financial model.")
+                issues.append(f"[all] Mentions an NPV of {number:,.0f}, which isn't in the financial model.")
     return issues
 
 
@@ -537,14 +550,45 @@ _PART_KEYS = (
 )
 
 
-def problems_by_part(problems: list[str]) -> dict[str, list[str]]:
-    """Which parts each problem points at. A problem that can't be placed goes to every part."""
+ALL_PARTS = tuple(name for name, _ in _PART_KEYS)
+_BRIEF_CLAIMS = ("overview", "current_position", "challenges", "business_model", "products_and_operations",
+                 "customers_and_markets", "competitors", "financial_snapshot")
+
+
+def part_of_claim(claim_id: str) -> str:
+    """The report part a claim id (from IntelligenceReport.claims) belongs to."""
+    if claim_id.startswith("technology_"):
+        return "technology"
+    if claim_id.startswith("recommendation_"):
+        return "recommendations"
+    if claim_id.startswith(_BRIEF_CLAIMS):
+        return "brief"
+    return "all"
+
+
+def _parts_for_target(target: str) -> list[str]:
+    """A checker issue's target names where it is. Its prose isn't searched: words in it mislead."""
+    lowered = target.lower()
+    if part_of_claim(lowered) != "all":
+        return [part_of_claim(lowered)]
+    return [name for name, keys in _PART_KEYS if any(k in lowered for k in keys)] or list(ALL_PARTS)
+
+
+def route_problems(check: "ReportCheckResult") -> dict[str, list[str]]:
+    """The problems to fix, grouped by the part to rewrite, from structured fields only."""
     grouped: dict[str, list[str]] = {}
-    for problem in problems:
-        lowered = problem.lower()
-        parts = [name for name, keys in _PART_KEYS if any(k in lowered for k in keys)] or [n for n, _ in _PART_KEYS]
-        for name in parts:
-            grouped.setdefault(name, []).append(problem)
+
+    def add(parts, text):
+        for name in (ALL_PARTS if parts == ["all"] else parts):
+            grouped.setdefault(name, []).append(text)
+
+    for issue in check.code_issues:
+        match = re.match(r"\[(\w+)\] ", issue)
+        add([match.group(1)] if match else ["all"], issue)
+    for v in check.unsupported:
+        add([part_of_claim(v.claim_id)], f"{v.claim_id}: {v.verdict.replace('_', ' ')}. {v.note}")
+    for i in check.blocking:
+        add(_parts_for_target(i.target), f"{i.target} ({i.kind.replace('_', ' ')}): {i.problem} Fix: {i.fix}")
     return grouped
 
 
@@ -569,8 +613,7 @@ def write_checked_report(task: dict, registry: EvidenceRegistry, financial_model
         if check.passed or round_number == max_revisions:
             return CheckedReport(report, check, round_number + 1, history)
         say(f"Revising: {len(check.problems())} problems")
-        report = write_report(task, registry, financial_model, report, problems_by_part(check.problems()),
-                              model, usage, say)
+        report = write_report(task, registry, financial_model, report, route_problems(check), model, usage, say)
     raise AssertionError("unreachable")
 
 

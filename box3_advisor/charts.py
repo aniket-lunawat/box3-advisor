@@ -360,7 +360,7 @@ def opportunity_ranking_data(opportunities: list[dict]) -> pd.DataFrame:
         "Decision": DECISION_LABELS.get(o.get("decision", "undecided"), "Undecided"),
         "Scores": f"importance {o['problem_importance']} x capability {o['capability']} x feasibility {o['feasibility']}",
         "Adoption": o["existing_adoption"].replace("_", " "), "Box": f"Box {o['box']}",
-    } for o in opportunities if not o.get("decision_reason", "").startswith("Superseded")]
+    } for o in opportunities if not (o.get("superseded_by") or o.get("decision_reason", "").startswith("Superseded"))]
     return pd.DataFrame(rows).sort_values("Quality", ascending=False) if rows else pd.DataFrame()
 
 
@@ -387,7 +387,7 @@ def opportunity_ranking_chart(opportunities: list[dict]) -> alt.TopLevelMixin | 
 
 def opportunity_matrix(opportunities: list[dict]) -> alt.TopLevelMixin | None:
     """Impact against effort, as the agent rated them. Prioritized ones are filled with the accent."""
-    live = [o for o in opportunities if not o.get("decision_reason", "").startswith("Superseded")]
+    live = [o for o in opportunities if not (o.get("superseded_by") or o.get("decision_reason", "").startswith("Superseded"))]
     if not live:
         return None
     rows, cells = [], {}

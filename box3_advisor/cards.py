@@ -85,7 +85,7 @@ def research_card(event: dict) -> None:
 
 
 def trend_card(event: dict) -> None:
-    st.markdown(f"**Research papers per year: {ui.md(event['topic'])}** {ui.chips([event.get('id', '')])}",
+    st.markdown(f"**Research papers per year: {ui.e(event['topic'])}** {ui.chips([event.get('id', '')])}",
                 unsafe_allow_html=True)
     st.altair_chart(charts.trend_chart(event["counts"]), width="stretch")
     st.caption("From OpenAlex. The last year is only partly counted, so it's drawn hollow.")

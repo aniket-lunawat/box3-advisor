@@ -339,6 +339,16 @@ def respond(
                 emit({"type": "notice", "text": "The reply was cut off at its length limit."})
             break
 
+        if response.stop_reason == "max_tokens":
+            # The last tool call may be cut off mid-input, so none of this batch is run.
+            conv.messages.append({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": b["id"], "is_error": True,
+                 "content": "Your reply was cut off at the length limit, so this call wasn't run. Send fewer or shorter calls."}
+                for b in tool_uses
+            ]})
+            emit({"type": "notice", "text": "A reply was cut off at its length limit; the agent was asked to retry."})
+            continue
+
         why = " ".join(texts)[:300]
         results, stop_after = [], None
         for block in tool_uses:
@@ -379,7 +389,7 @@ def resolve_pending(
         raise ValueError("That action isn't waiting for confirmation.")
     if not approved:
         action["status"] = "declined"
-        note = f"[I declined: {action['summary']}.]"
+        note = f"[I declined your proposed {action['kind'].replace('_', ' ')} change.]"
     elif action["kind"] == "business_profile":
         payload = action["payload"]
         fields = {**payload["fields"], **(edits or {})}
@@ -396,7 +406,7 @@ def resolve_pending(
             business_id = store.save_business(profile, db_path=db_path)
         conv.business_id = business_id
         action["status"] = "approved"
-        note = f"[I confirmed: {action['summary']}. It's saved and active.]"
+        note = f"[I confirmed the business profile for {profile.name[:80]}. It's saved and active.]"
     elif action["kind"] == "watch":
         from . import watch
 
@@ -411,7 +421,7 @@ def resolve_pending(
         current = store.get_business(payload["business_id"], db_path)
         store.save_business(current.with_updates({payload["field"]: value_}, "confirmed"), payload["business_id"], db_path)
         action["status"] = "approved"
-        note = f"[I confirmed: set {payload['field'].replace('_', ' ')} to {value_}.]"
+        note = f"[I confirmed the change to {payload['field'].replace('_', ' ')}.]"
     else:
         raise ValueError(f"Unknown action kind {action['kind']!r}.")
     conv.events.append({"type": "resolved", "id": action_id, "status": action["status"]})

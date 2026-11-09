@@ -122,6 +122,15 @@ class EvidenceRegistry:
         chosen = [self.items[i] for i in ids if i in self.items] if ids is not None else list(self.items.values())
         return "\n\n".join(item.line(excerpt_chars) for item in chosen) or "(No evidence gathered yet.)"
 
+    def invalid_citations(self, ids: Iterable[str]) -> list[str]:
+        """Entries of a citations list that aren't an existing evidence ID, exactly."""
+        bad = []
+        for raw in ids:
+            cited = str(raw).strip()
+            if not (CITATION.fullmatch(cited) and cited in self.items) and cited not in bad:
+                bad.append(cited)
+        return bad
+
     def unknown_citations(self, texts: Iterable[str]) -> list[str]:
         """IDs cited in `texts` that don't exist, in the order first seen."""
         missing = []

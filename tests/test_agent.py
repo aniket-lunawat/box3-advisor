@@ -162,7 +162,7 @@ class AgentLoop(unittest.TestCase):
 
 
 class ReadPage(unittest.TestCase):
-    def fake_get(self, status=200, content_type="text/html", body=b"<p>Hi</p>", headers=None):
+    def fake_get(self, status=200, content_type="text/html", body=b"<p>Hi</p>", headers=None, peer="93.184.216.34"):
         response = mock.MagicMock()
         response.__enter__.return_value = response
         response.status_code = status
@@ -171,7 +171,23 @@ class ReadPage(unittest.TestCase):
         response.encoding = "utf-8"
         response.iter_content.return_value = [body]
         response.raise_for_status.side_effect = None if status < 400 else RuntimeError(str(status))
+        response.raw._connection.sock.getpeername.return_value = (peer, 443)
         return response
+
+    def session_get(self, **kwargs):
+        """Patches the requests session read_page uses; returns a context giving its get mock."""
+        get = mock.Mock(**kwargs)
+        patcher = mock.patch.object(research.requests, "Session", return_value=mock.Mock(get=get))
+
+        class Context:
+            def __enter__(self_inner):
+                patcher.start()
+                return get
+
+            def __exit__(self_inner, *exc):
+                patcher.stop()
+
+        return Context()
 
     def public(self):
         patcher = mock.patch.object(
@@ -188,7 +204,7 @@ class ReadPage(unittest.TestCase):
         for url in ("file:///c:/secrets.txt", "ftp://example.com/x", "http://localhost/admin",
                     "http://127.0.0.1:8501/", "http://169.254.169.254/latest/meta-data",
                     "http://10.0.0.5/", "http://[::1]/"):
-            with self.subTest(url), mock.patch.object(research.requests, "get") as get:
+            with self.subTest(url), self.session_get() as get:
                 with self.assertRaises(ValueError):
                     research.read_page(url)
                 get.assert_not_called()
@@ -203,26 +219,67 @@ class ReadPage(unittest.TestCase):
             return real_lookup(host, port, *args, **kwargs)
 
         with mock.patch.object(socket, "getaddrinfo", side_effect=lookup), \
-                mock.patch.object(research.requests, "get", return_value=hop) as get:
+                self.session_get(return_value=hop) as get:
             with self.assertRaisesRegex(ValueError, "private or local"):
                 research.read_page("https://example.com/")
         self.assertEqual(get.call_count, 1)
 
     def test_rejects_pdf_and_redirect_loops(self):
         self.public()
-        with mock.patch.object(research.requests, "get", return_value=self.fake_get(content_type="application/pdf")):
+        with self.session_get(return_value=self.fake_get(content_type="application/pdf")):
             with self.assertRaisesRegex(ValueError, "type of document"):
                 research.read_page("https://example.com/a.pdf")
         loop = self.fake_get(302, headers={"Location": "https://example.com/again"})
-        with mock.patch.object(research.requests, "get", return_value=loop):
+        with self.session_get(return_value=loop):
             with self.assertRaisesRegex(ValueError, "redirected too many"):
                 research.read_page("https://example.com/")
 
     def test_sec_refusal_explains_the_contact_setting(self):
         self.public()
-        with mock.patch.object(research.requests, "get", return_value=self.fake_get(403)):
+        with self.session_get(return_value=self.fake_get(403)):
             with self.assertRaisesRegex(ValueError, "BOX3_CONTACT_EMAIL"):
                 research.read_page("https://www.sec.gov/Archives/x.htm")
+
+
+class ReadPageHardening(ReadPage):
+    """From the security review."""
+
+    def test_rebinding_to_a_private_address_is_caught_after_connecting(self):
+        self.public()  # The first lookup says public...
+        with self.session_get(return_value=self.fake_get(peer="127.0.0.1")):  # ...but the connection went local
+            with self.assertRaisesRegex(ValueError, "private or local"):
+                research.read_page("https://example.com/")
+
+    def test_ipv4_inside_ipv6_is_unwrapped(self):
+        for address in ("64:ff9b::7f00:1", "::ffff:127.0.0.1", "::ffff:10.0.0.1"):
+            self.assertFalse(research._is_public(address), address)
+        self.assertTrue(research._is_public("8.8.8.8"))
+
+    def test_environment_proxies_are_ignored(self):
+        self.public()
+        with self.session_get(return_value=self.fake_get()):
+            research.read_page("https://example.com/")
+            self.assertFalse(research.requests.Session.return_value.trust_env)
+
+    def test_slow_pages_are_cut_off(self):
+        self.public()
+        page = self.fake_get()
+        page.iter_content.return_value = [b"<p>a</p>", b"<p>b</p>"]
+        with self.session_get(return_value=page), mock.patch.object(research, "READ_DEADLINE_SECONDS", -1):
+            with self.assertRaisesRegex(ValueError, "longer than"):
+                research.read_page("https://example.com/")
+
+    def test_contact_email_only_goes_to_sec_and_research_services(self):
+        with mock.patch.dict(os.environ, {"BOX3_CONTACT_EMAIL": "me@x.test"}):
+            self.assertNotIn("me@x.test", research.user_agent("https://random.example/page"))
+            self.assertNotIn("me@x.test", research.user_agent("https://notsec.gov.example/page"))
+            self.assertIn("me@x.test", research.user_agent("https://efts.sec.gov/LATEST/search"))
+            self.assertIn("me@x.test", research.user_agent())
+
+    def test_only_web_links_are_kept(self):
+        self.assertEqual(research.safe_url("javascript:alert(1)"), "")
+        self.assertEqual(research.safe_url("data:text/html,x"), "")
+        self.assertEqual(research.safe_url("https://ok.example/a"), "https://ok.example/a")
 
 
 if __name__ == "__main__":

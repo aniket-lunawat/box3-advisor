@@ -281,10 +281,27 @@ def _safe_name(name: str) -> str:
     return base
 
 
+MAX_COURSE_FILE_BYTES = 25_000_000
+MAX_COURSE_PAGES = 500
+
+
 def add_course_file(name: str, data: bytes, course: Path | None = None) -> int:
     """Saves an uploaded file to the course folder. Returns how many passages it adds."""
     course = course or course_dir()
     safe = _safe_name(name)
+    if len(data) > MAX_COURSE_FILE_BYTES:
+        raise documents.DocumentError(f"{safe} is larger than {MAX_COURSE_FILE_BYTES // 1_000_000} MB. Upload a smaller file.")
+    if safe.lower().endswith(".pdf"):
+        import io
+
+        from pypdf import PdfReader
+
+        try:
+            pages = len(PdfReader(io.BytesIO(data)).pages)
+        except Exception as e:  # noqa: BLE001 - reported below as an unreadable file
+            raise documents.DocumentError(f"{safe} couldn't be read as a PDF: {e}") from e
+        if pages > MAX_COURSE_PAGES:
+            raise documents.DocumentError(f"{safe} has {pages} pages; the limit is {MAX_COURSE_PAGES}.")
     documents.read_document(safe, data)  # Rejects unreadable files before saving.
     course.mkdir(parents=True, exist_ok=True)
     path = course / safe
